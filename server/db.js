@@ -405,6 +405,11 @@ const stmts = {
     SELECT COUNT(*) AS n FROM audit_log
     WHERE host_id = ? AND container_id = ? AND ts >= ? AND action IN ('start', 'restart')
   `),
+  countManualStartsByContainerSince: db.prepare(`
+    SELECT container_id AS containerId, COUNT(*) AS n FROM audit_log
+    WHERE host_id = ? AND ts >= ? AND action IN ('start', 'restart')
+    GROUP BY container_id
+  `),
   insertHostReachability: db.prepare(`INSERT INTO host_reachability (host_id, ts, reachable) VALUES (?, ?, ?)`),
   getHostReachabilityTransitions: db.prepare(`SELECT ts, reachable FROM host_reachability WHERE host_id = ? AND ts >= ? ORDER BY ts ASC`),
   getHostReachabilitySeed: db.prepare(`SELECT reachable FROM host_reachability WHERE host_id = ? AND ts < ? ORDER BY ts DESC LIMIT 1`),
@@ -764,6 +769,12 @@ function countManualStartsSince(hostId, containerId, sinceTs) {
   return stmts.countManualStartsSince.get(hostId, containerId, sinceTs).n;
 }
 
+// Batched form of countManualStartsSince, for the List's unexpectedRestarts1h.
+function getManualStartCountsByContainer(hostId, sinceTs) {
+  const rows = stmts.countManualStartsByContainerSince.all(hostId, sinceTs);
+  return new Map(rows.map((r) => [r.containerId, r.n]));
+}
+
 function getEvents(hostId, { sinceTs = 0, limit = 200 } = {}) {
   return stmts.getEvents.all(hostId, sinceTs, limit);
 }
@@ -961,6 +972,7 @@ module.exports = {
   getLastHostReachability,
   countManualStopsSince,
   countManualStartsSince,
+  getManualStartCountsByContainer,
   getEvents,
   clearEvents,
   getAuditLog,

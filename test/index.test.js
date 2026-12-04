@@ -1237,6 +1237,21 @@ test('GET /hosts/:hostId/dashboard', async (t) => {
     assert.ok('restartCount1h' in bundle.body.containers[0]);
   });
 
+  // Mocked counts rather than seeded rows: events/audit rows on this host would leak into the uptime and
+  // clear tests below. The SQL itself is covered in db.test.js.
+  await t.test('unexpectedRestarts1h leaves out the starts the user clicked', async (t2) => {
+    withSnapshot(t2);
+    t2.mock.method(db, 'getRestartCountsByContainer', () => new Map([['aaaaaaaaaaaa', 3]]));
+    t2.mock.method(db, 'getManualStartCountsByContainer', () => new Map([['aaaaaaaaaaaa', 2]]));
+    require('../server/routes/dashboardData').forgetDashboardCaches(hostId);
+    const agent = await loginAs(ADMIN_USER, ADMIN_PASSWORD);
+    const { body } = await agent.get(`/api/hosts/${hostId}/containers`);
+    const web = body.find((c) => c.id === 'aaaaaaaaaaaa');
+    assert.equal(web.restartCount1h, 3);
+    assert.equal(web.unexpectedRestarts1h, 1);
+    assert.equal(body.find((c) => c.id === 'bbbbbbbbbbbb').unexpectedRestarts1h, 0);
+  });
+
   await t.test('its stats match GET /stats exactly', async (t2) => {
     withSnapshot(t2);
     const agent = await loginAs(ADMIN_USER, ADMIN_PASSWORD);

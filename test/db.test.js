@@ -983,3 +983,30 @@ test('pruneOld: rowid-walk prune of the metrics and events tables', async (t) =>
   });
   reset();
 });
+
+test('getManualStartCountsByContainer counts only start/restart audit rows, per container and host', () => {
+  const H = 'db-test-manual-starts-host';
+  const row = (action, containerId, hostId = H) => ({
+    ts: (nextTs += 1000),
+    username: 'admin',
+    hostId,
+    containerId,
+    containerName: 'web',
+    action,
+    result: 'ok',
+    error: null,
+  });
+  for (const r of [
+    row('start', 'c1'),
+    row('restart', 'c1'),
+    row('stop', 'c1'),
+    row('start', 'c2'),
+    row('start', 'c1', 'db-test-manual-starts-other'),
+  ]) {
+    db.insertAuditLog(r);
+  }
+  const counts = db.getManualStartCountsByContainer(H, 0);
+  assert.equal(counts.get('c1'), 2, 'a stop is not a start');
+  assert.equal(counts.get('c2'), 1);
+  assert.equal(counts.size, 2, 'another host contributes nothing');
+});

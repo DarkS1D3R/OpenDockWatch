@@ -22,12 +22,18 @@ function forgetDashboardCaches(hostId) {
   dashboardExtrasCache.delete(hostId);
 }
 
+// counts: every 'start' event; manual: the user's own starts/restarts (audit_log), subtracted for unexpectedRestarts1h.
 function restartCountsFor(hostId, statsTs) {
   const cached = restartCountsCache.get(hostId);
-  if (statsTs && cached && cached.statsTs === statsTs) return cached.counts;
-  const counts = db.getRestartCountsByContainer(hostId, Date.now() - 3_600_000);
-  restartCountsCache.set(hostId, { statsTs, counts });
-  return counts;
+  if (statsTs && cached && cached.statsTs === statsTs) return cached;
+  const since = Date.now() - 3_600_000;
+  const entry = {
+    statsTs,
+    counts: db.getRestartCountsByContainer(hostId, since),
+    manual: db.getManualStartCountsByContainer(hostId, since),
+  };
+  restartCountsCache.set(hostId, entry);
+  return entry;
 }
 
 // Served from the collector's snapshot, same reason as statsFor: at most POLL_MS stale (the
@@ -40,12 +46,13 @@ async function containersFor(host, { fresh = false } = {}) {
   // fresh means "a start/stop/restart just happened, staleness reads as didn't work" - that
   // applies to restartCount1h too, so it bypasses the cache here the same way the container list
   // itself bypasses the snapshot above, rather than serving a count from before the action.
-  const restartCounts = restartCountsFor(host.id, fresh ? null : snapshot && snapshot.statsTs);
+  const { counts, manual } = restartCountsFor(host.id, fresh ? null : snapshot && snapshot.statsTs);
   // The snapshot's container objects are the collector's own and get read on every poll - copy
   // rather than annotating them in place with a field only this response wants.
   return containers.map((c) => ({
     ...c,
-    restartCount1h: restartCounts.get(c.id) || 0,
+    restartCount1h: counts.get(c.id) || 0,
+    unexpectedRestarts1h: Math.max(0, (counts.get(c.id) || 0) - (manual.get(c.id) || 0)),
     iconHint: docker.iconHintFor(host.id, c.id),
     imageUpdate: imageUpdates.statusFor(host.id, c.id),
   }));

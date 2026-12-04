@@ -1,6 +1,7 @@
 import { healthColor, healthLabel, formatBytes, iconFor, badgeInnerHtml, badgeTitle, badgeIsTile } from '../format.js';
 import { SORT_KEYS, DEFAULT_SORT_DIR, sortContainers, loadSort, saveSort } from '../lib/containerSort.js';
 import { rowActions, groupActions, actionLabel, shortStatus, memoryCell, portsCell } from '../lib/containerRow.js';
+import { containerProblem, problemSummary } from '../lib/containerProblem.js';
 import MiniSpark from './MiniSpark.js';
 
 const SORT_LABELS = { name: 'Name', cpu: 'CPU', mem: 'Memory', restarts: 'Restarts (1h)' };
@@ -44,6 +45,17 @@ export default {
         : this.groupedContainers;
       if (!this.sort) return groups;
       return groups.map(([name, items]) => [name, sortContainers(items, this.sort, this.stats)]);
+    },
+    // id -> problem, and group name -> summary, built once per render rather than per row.
+    problemById() {
+      const map = {};
+      for (const [, items] of this.groupedContainers) for (const c of items) map[c.id] = containerProblem(c);
+      return map;
+    },
+    groupProblems() {
+      const map = {};
+      for (const [name, items] of this.filteredGroups) map[name] = problemSummary(items.map((c) => this.problemById[c.id]));
+      return map;
     },
     sortOptions() {
       return SORT_KEYS.map((key) => ({ key, label: SORT_LABELS[key] }));
@@ -163,6 +175,7 @@ export default {
           <button type="button" class="group-toggle" :aria-expanded="String(!collapsedGroups[groupName])" @click.stop="toggleGroup(groupName)">
             <span class="chevron" :class="{open: !collapsedGroups[groupName]}" aria-hidden="true">&#9656;</span>
             {{ groupName }} <span class="muted">({{ items.length }})</span>
+            <span v-if="groupProblems[groupName]" class="problem-chip" :class="'problem-' + groupProblems[groupName].level">{{ groupProblems[groupName].label }}</span>
           </button>
           <div v-if="isAdmin && isRealGroup(groupName)" class="group-actions" @click.stop title="Batch action for every container in this compose project">
             <button v-for="g in groupActions(items)" :key="g.action" :disabled="!!groupActionInFlight[groupName]" @click="$emit('group-action', groupName, g.action)">{{ g.label }}</button>
@@ -185,9 +198,9 @@ export default {
               v-for="c in items"
               :key="c.id"
               class="row-clickable"
-              :class="{'row-selected': c.id === selectedContainerId}"
+              :class="[{'row-selected': c.id === selectedContainerId}, problemById[c.id] ? 'row-problem-' + problemById[c.id].level : '']"
               tabindex="0"
-              :aria-label="c.name + ', ' + c.status + ' - press Enter for details'"
+              :aria-label="c.name + ', ' + c.status + (problemById[c.id] ? ', problem: ' + problemById[c.id].reason : '') + ' - press Enter for details'"
               @click="$emit('select', c.id)"
               @keydown.enter.self="$emit('select', c.id)"
               @keydown.space.self.prevent="$emit('select', c.id)"
@@ -196,7 +209,8 @@ export default {
               <td class="muted"><span v-if="c.imageUpdate && c.imageUpdate.status === 'outdated'" class="image-update-badge" role="img" aria-label="Newer image available" title="Newer image available">⬆</span>{{ c.image }}</td>
               <td>
                 <div class="status-cell">
-                  <span class="status-text" :class="stateClass(c)" :title="c.status">{{ shortStatus(c.status) }}</span>
+                  <span class="status-text" :class="problemById[c.id] ? 'problem-' + problemById[c.id].level : stateClass(c)" :title="c.status">{{ shortStatus(c.status) }}</span>
+                  <span v-if="problemById[c.id]" class="problem-chip" :class="'problem-' + problemById[c.id].level">{{ problemById[c.id].reason }}</span>
                   <span
                     v-if="c.health"
                     class="health-dot"
@@ -205,7 +219,7 @@ export default {
                     role="img"
                     :aria-label="healthTitle(c.health)"
                   ></span>
-                  <span v-if="c.restartCount1h" class="restart-badge" title="Restarts in the last hour">⟳ {{ c.restartCount1h }}</span>
+                  <span v-if="c.restartCount1h && !(problemById[c.id] && problemById[c.id].kind === 'restarts')" class="restart-badge" title="Restarts in the last hour">⟳ {{ c.restartCount1h }}</span>
                 </div>
               </td>
               <td class="muted">

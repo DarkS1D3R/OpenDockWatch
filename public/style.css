@@ -1040,6 +1040,52 @@ table.containers td:nth-child(7) {
 .row-clickable:hover {
   background: var(--raised);
 }
+/* Problem rows (lib/containerProblem.js): a left accent bar plus a faint tint, both mixed from the
+   theme's own state colours. Hover deepens the tint; a selected row takes its own background (below)
+   but keeps the bar, so it still reads as a problem. */
+.row-problem-critical {
+  background: color-mix(in srgb, var(--unhealthy) 9%, transparent);
+}
+.row-problem-warning {
+  background: color-mix(in srgb, var(--warn) 9%, transparent);
+}
+.row-problem-critical:hover {
+  background: color-mix(in srgb, var(--unhealthy) 16%, transparent);
+}
+.row-problem-warning:hover {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+}
+.row-problem-critical td:first-child {
+  box-shadow: inset 4px 0 0 var(--unhealthy);
+}
+.row-problem-warning td:first-child {
+  box-shadow: inset 4px 0 0 var(--warn);
+}
+.status-text.problem-critical {
+  color: var(--unhealthy);
+  font-weight: 600;
+}
+.status-text.problem-warning {
+  color: var(--warn);
+  font-weight: 600;
+}
+.problem-chip {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 10px;
+  border: 1px solid currentColor;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.problem-chip.problem-critical {
+  color: var(--unhealthy);
+  background: color-mix(in srgb, var(--unhealthy) 14%, transparent);
+}
+.problem-chip.problem-warning {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+}
 .row-selected {
   background: var(--row-selected) !important;
 }
