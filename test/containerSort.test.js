@@ -23,8 +23,26 @@ const STATS = {
 };
 
 test('sortContainers', async (t) => {
-  await t.test('returns the list untouched when no sort is chosen', () => {
+  await t.test("returns the list untouched for docker's own order", () => {
+    assert.equal(m.sortContainers(ITEMS, m.NO_SORT, STATS), ITEMS);
     assert.equal(m.sortContainers(ITEMS, null, STATS), ITEMS);
+  });
+
+  await t.test('problems first: critical, then warning, then healthy, ties by name', () => {
+    const list = [
+      c('1', 'zeta'),
+      c('2', 'beta', { unexpectedRestarts1h: 1 }),
+      c('3', 'gamma', { health: 'unhealthy' }),
+      c('4', 'alpha'),
+      c('5', 'delta', { state: 'restarting' }),
+    ];
+    assert.deepEqual(names(m.sortContainers(list, m.DEFAULT_SORT, {})), ['delta', 'gamma', 'beta', 'alpha', 'zeta']);
+  });
+
+  await t.test('problems first uses a supplied problem map instead of recomputing', () => {
+    const list = [c('1', 'a'), c('2', 'b')];
+    const out = m.sortContainers(list, m.DEFAULT_SORT, {}, { 2: { level: 'warning' } });
+    assert.deepEqual(names(out), ['b', 'a']);
   });
 
   await t.test('never mutates the input', () => {
@@ -78,6 +96,30 @@ test('sortContainers', async (t) => {
   });
 });
 
+test('sortGroups', async (t) => {
+  const crit = c('1', 'a', { health: 'unhealthy' });
+  const warn = c('2', 'b', { unexpectedRestarts1h: 1 });
+  const ok1 = c('3', 'c');
+  const ok2 = c('4', 'd');
+  const problems = { 1: { level: 'critical' }, 2: { level: 'warning' }, 3: null, 4: null };
+  const groups = [
+    ['alpha', [ok1]],
+    ['Ungrouped', [warn]],
+    ['bravo', [ok2, crit]],
+    ['charlie', [ok2]],
+  ];
+  await t.test('floats critical groups, then warning, then the rest, keeping order within a rank', () => {
+    assert.deepEqual(
+      m.sortGroups(groups, m.DEFAULT_SORT, problems).map(([n]) => n),
+      ['bravo', 'Ungrouped', 'alpha', 'charlie']
+    );
+  });
+  await t.test('leaves group order alone for every other sort', () => {
+    assert.equal(m.sortGroups(groups, { key: 'name', dir: 'asc' }, problems), groups);
+    assert.equal(m.sortGroups(groups, m.NO_SORT, problems), groups);
+  });
+});
+
 test('normalizeSort', async (t) => {
   await t.test('accepts a known key and direction', () => {
     assert.deepEqual(m.normalizeSort({ key: 'cpu', dir: 'asc' }), { key: 'cpu', dir: 'asc' });
@@ -86,8 +128,12 @@ test('normalizeSort', async (t) => {
     assert.deepEqual(m.normalizeSort({ key: 'name', dir: 'sideways' }), { key: 'name', dir: 'asc' });
     assert.deepEqual(m.normalizeSort({ key: 'cpu' }), { key: 'cpu', dir: 'desc' });
   });
-  await t.test('drops anything that is not a known key', () => {
-    for (const bad of [null, undefined, 'cpu', 5, {}, { key: 'bogus', dir: 'asc' }]) assert.equal(m.normalizeSort(bad), null);
+  await t.test('falls back to problems-first for anything that is not a known key', () => {
+    for (const bad of [null, undefined, 'cpu', 5, {}, { key: 'bogus', dir: 'asc' }]) assert.deepEqual(m.normalizeSort(bad), m.DEFAULT_SORT);
+  });
+  await t.test('keeps the explicit docker-order marker, and pins the problems direction', () => {
+    assert.deepEqual(m.normalizeSort({ key: 'none' }), m.NO_SORT);
+    assert.deepEqual(m.normalizeSort({ key: 'problems', dir: 'asc' }), m.DEFAULT_SORT);
   });
 });
 
@@ -102,16 +148,23 @@ test('loadSort / saveSort', async (t) => {
     m.saveSort({ key: 'mem', dir: 'desc' }, s);
     assert.deepEqual(m.loadSort(s), { key: 'mem', dir: 'desc' });
   });
-  await t.test('saving null forgets it', () => {
+  await t.test('docker order is remembered, not mistaken for "nothing stored"', () => {
     const s = fakeStorage();
-    m.saveSort({ key: 'mem', dir: 'desc' }, s);
-    m.saveSort(null, s);
-    assert.equal(m.loadSort(s), null);
+    m.saveSort(m.NO_SORT, s);
+    assert.deepEqual(m.loadSort(s), m.NO_SORT);
+  });
+  await t.test('nothing stored means problems first', () => {
+    assert.deepEqual(m.loadSort(fakeStorage()), m.DEFAULT_SORT);
+  });
+  await t.test('an old stored sort still works', () => {
+    const s = fakeStorage();
+    s.setItem('odw:list:sort', JSON.stringify({ key: 'restarts', dir: 'asc' }));
+    assert.deepEqual(m.loadSort(s), { key: 'restarts', dir: 'asc' });
   });
   await t.test('survives corrupt storage and storage that throws', () => {
     const corrupt = fakeStorage();
     corrupt.setItem('odw:list:sort', '{not json');
-    assert.equal(m.loadSort(corrupt), null);
+    assert.deepEqual(m.loadSort(corrupt), m.DEFAULT_SORT);
     const throwing = {
       getItem() {
         throw new Error('blocked');
@@ -123,7 +176,7 @@ test('loadSort / saveSort', async (t) => {
         throw new Error('blocked');
       },
     };
-    assert.equal(m.loadSort(throwing), null);
+    assert.deepEqual(m.loadSort(throwing), m.DEFAULT_SORT);
     assert.doesNotThrow(() => m.saveSort({ key: 'cpu', dir: 'asc' }, throwing));
   });
 });
