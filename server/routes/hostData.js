@@ -9,7 +9,7 @@ const { computeContainerUptime, computeHostUptime } = require('../uptime');
 const { HISTORY_RANGES } = require('../historyRanges');
 const metricsCollector = require('../metricsCollector');
 const logger = require('../logger');
-const { hostDisplayName, hostOverview } = require('../overview');
+const { hostDisplayName, hostOverview, buildHostSpark, sparkWindowStart, SPARK_BUCKET_MS } = require('../overview');
 const imageUpdates = require('../imageUpdates');
 const inventory = require('../inventory');
 const { requireHost, requireContainerId, intParam, dockerError } = require('./middleware');
@@ -45,19 +45,39 @@ router.get('/hosts', async (req, res) => {
   res.json(results);
 });
 
+const overviewSparkCache = new Map(); // hostId -> { windowStart, spark }
+
+// One sqlite read per host per minute, shared by every viewer; pruned to the configured hosts.
+function overviewSparkFor(host, now) {
+  const windowStart = sparkWindowStart(now);
+  const cached = overviewSparkCache.get(host.id);
+  if (cached && cached.windowStart === windowStart) return cached.spark;
+  const rows = db.getHostMetricsHistory(host.id, windowStart, SPARK_BUCKET_MS);
+  const spark = buildHostSpark(rows, now);
+  overviewSparkCache.set(host.id, { windowStart, spark });
+  return spark;
+}
+
 // The all-hosts overview: one row per configured host, memory and sqlite only - unlike /hosts above,
 // it never probes a host the collector has not polled yet; that row just reads 'pending'.
 router.get('/overview', (req, res) => {
+  const hosts = loadHosts();
+  const now = Date.now();
+  const ids = new Set(hosts.map((h) => h.id));
+  for (const id of overviewSparkCache.keys()) if (!ids.has(id)) overviewSparkCache.delete(id);
   res.json(
-    loadHosts().map((host) =>
-      hostOverview({
+    hosts.map((host) => {
+      const snapshot = metricsCollector.getSnapshot(host.id);
+      const up = !!(snapshot && snapshot.ts && snapshot.reachable !== false);
+      return hostOverview({
         host,
-        snapshot: metricsCollector.getSnapshot(host.id),
+        snapshot,
+        spark: up ? overviewSparkFor(host, now) : null,
         openAlerts: db.countOpenAlerts(host.id),
         lastReachability: db.getLastHostReachability(host.id),
         imageUpdates: imageUpdates.countOutdated(host.id),
-      })
-    )
+      });
+    })
   );
 });
 

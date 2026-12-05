@@ -3126,6 +3126,11 @@ table.hosts-table tr:last-child td {
 .host-name {
   font-weight: 600;
 }
+/* The Hosts-tab sparkline: the same chart as the List view, minus the button that opens a modal. */
+.cell-metric-row > .host-spark {
+  flex: 0 1 120px;
+  min-width: 60px;
+}
 .host-kind {
   margin-left: 6px;
   font-size: 11px;

@@ -1,6 +1,7 @@
 import { POLL_MS, MAX_POLL_BACKOFF_MS, HIDDEN_POLL_MS } from '../constants.js';
 import { apiGetOverview } from '../api.js';
 import { stateEmoji } from '../format.js';
+import MiniSpark from './MiniSpark.js';
 import {
   STATUS_LABELS,
   sortOverviewRows,
@@ -17,6 +18,7 @@ import {
 // own chained poll, so it costs one request per POLL_MS only while on screen. See docs/architecture/frontend.md.
 export default {
   name: 'HostsOverview',
+  components: { MiniSpark },
   props: {
     selectedHostId: { type: String, default: null },
   },
@@ -147,10 +149,24 @@ export default {
                 <div v-for="p in containerProblems(row)" :key="p" class="host-problem small">{{ p }}</div>
                 <div v-if="row.imageUpdates" class="image-update-update small">{{ row.imageUpdates }} with a newer image</div>
               </td>
-              <td class="muted">{{ cpuLabel(row) }}</td>
               <td class="muted">
-                {{ memLabel(row) }}
-                <span v-if="memPercent(row) !== null" class="small">({{ memPercent(row).toFixed(0) }}%)</span>
+                <div class="cell-metric-row">
+                  <span>{{ cpuLabel(row) }}</span>
+                  <span v-if="row.spark" class="host-spark" aria-hidden="true">
+                    <mini-spark :samples="row.spark.cpu" variant="cpu" :slot-count="60"></mini-spark>
+                  </span>
+                </div>
+              </td>
+              <td class="muted">
+                <div class="cell-metric-row">
+                  <span>
+                    {{ memLabel(row) }}
+                    <span v-if="memPercent(row) !== null" class="small">({{ memPercent(row).toFixed(0) }}%)</span>
+                  </span>
+                  <span v-if="row.spark" class="host-spark" aria-hidden="true">
+                    <mini-spark :samples="row.spark.mem" variant="mem" :slot-count="60"></mini-spark>
+                  </span>
+                </div>
               </td>
               <td>
                 <button

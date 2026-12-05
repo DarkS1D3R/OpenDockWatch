@@ -27,7 +27,30 @@ function hostStatus({ polled, reachable, openAlerts, containers }) {
   return 'ok';
 }
 
-function hostOverview({ host, snapshot, openAlerts = 0, lastReachability = null, imageUpdates = 0 }) {
+const SPARK_SLOTS = 60;
+const SPARK_BUCKET_MS = 60_000;
+
+// The minute-aligned start of the window's first slot, and so also the sinceTs to query from.
+function sparkWindowStart(now) {
+  return now - (now % SPARK_BUCKET_MS) - (SPARK_SLOTS - 1) * SPARK_BUCKET_MS;
+}
+
+// Rows from getHostMetricsHistory (`bucket` is a bucket's start ts) into SPARK_SLOTS time-aligned
+// slots ending at the minute holding `now`; an empty bucket stays null so a gap stays a gap.
+function buildHostSpark(rows, now) {
+  const start = sparkWindowStart(now);
+  const cpu = new Array(SPARK_SLOTS).fill(null);
+  const mem = new Array(SPARK_SLOTS).fill(null);
+  for (const r of rows || []) {
+    const i = Math.round((r.bucket - start) / SPARK_BUCKET_MS);
+    if (i < 0 || i >= SPARK_SLOTS) continue;
+    cpu[i] = r.cpuPercent;
+    mem[i] = r.memUsedBytes;
+  }
+  return { cpu, mem };
+}
+
+function hostOverview({ host, snapshot, openAlerts = 0, lastReachability = null, imageUpdates = 0, spark = null }) {
   const polled = !!(snapshot && snapshot.ts);
   const reachable = polled ? snapshot.reachable !== false : null;
   // Counted only once a poll has delivered a container list: before that, or while down, zero
@@ -51,9 +74,20 @@ function hostOverview({ host, snapshot, openAlerts = 0, lastReachability = null,
     openAlerts,
     // Not part of status: a newer image is something to plan for, not something wrong.
     imageUpdates: reachable ? imageUpdates : 0,
+    // Hidden for a pending or down host: a last-hour line beside "Unreachable" would read as live.
+    spark: reachable ? spark : null,
   };
   row.status = hostStatus(row);
   return row;
 }
 
-module.exports = { hostDisplayName, countContainers, hostStatus, hostOverview };
+module.exports = {
+  SPARK_SLOTS,
+  SPARK_BUCKET_MS,
+  hostDisplayName,
+  countContainers,
+  hostStatus,
+  sparkWindowStart,
+  buildHostSpark,
+  hostOverview,
+};

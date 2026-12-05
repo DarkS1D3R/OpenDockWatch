@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { hostDisplayName, countContainers, hostStatus, hostOverview } = require('../server/overview');
+const { hostDisplayName, countContainers, hostStatus, hostOverview, buildHostSpark, sparkWindowStart } = require('../server/overview');
 
 const LOCAL = { id: 'local' };
 const REMOTE = { id: 'edge', name: 'Edge box', dockerHost: 'ssh://deploy@edge.example.com' };
@@ -80,8 +80,16 @@ test('hostOverview', async (t) => {
       memTotalBytes: 8e9,
       openAlerts: 0,
       imageUpdates: 0,
+      spark: null,
       status: 'ok',
     });
+  });
+
+  await t.test('the spark series rides along for a reachable host and is dropped for pending or down', () => {
+    const spark = { cpu: [1], mem: [2] };
+    assert.equal(hostOverview({ host: LOCAL, snapshot: snapshot(), spark }).spark, spark);
+    assert.equal(hostOverview({ host: LOCAL, snapshot: null, spark }).spark, null);
+    assert.equal(hostOverview({ host: LOCAL, snapshot: snapshot({ reachable: false }), spark }).spark, null);
   });
 
   await t.test('image updates are counted but never make a host need a look', () => {
@@ -142,5 +150,36 @@ test('hostOverview', async (t) => {
   await t.test('an up host ignores an old down transition', () => {
     const row = hostOverview({ host: LOCAL, snapshot: snapshot(), lastReachability: { ts: 500, reachable: false } });
     assert.equal(row.downSince, null);
+  });
+});
+
+test('buildHostSpark', async (t) => {
+  // 12:30:45 on a minute grid: the last slot is the 12:30 bucket, the first is 59 minutes before it.
+  const now = 1_700_000_000_000 - (1_700_000_000_000 % 60_000) + 45_000;
+  const last = now - (now % 60_000);
+  const row = (bucket, cpuPercent, memUsedBytes) => ({ bucket, cpuPercent, memUsedBytes });
+
+  await t.test('the window is 60 minute-aligned slots ending at the current minute', () => {
+    assert.equal(sparkWindowStart(now), last - 59 * 60_000);
+    const { cpu, mem } = buildHostSpark([row(last, 5, 50), row(last - 59 * 60_000, 1, 10)], now);
+    assert.equal(cpu.length, 60);
+    assert.equal(mem.length, 60);
+    assert.equal(cpu[59], 5);
+    assert.equal(mem[59], 50);
+    assert.equal(cpu[0], 1);
+    assert.equal(mem[0], 10);
+  });
+
+  await t.test('a missing bucket stays a null gap instead of squeezing neighbours together', () => {
+    const { cpu } = buildHostSpark([row(last - 120_000, 3, 30), row(last, 4, 40)], now);
+    assert.deepEqual([cpu[57], cpu[58], cpu[59]], [3, null, 4]);
+    assert.equal(cpu.filter((v) => v !== null).length, 2);
+  });
+
+  await t.test('no rows is all null, and rows outside the window are ignored', () => {
+    assert.deepEqual(buildHostSpark([], now).cpu, new Array(60).fill(null));
+    assert.deepEqual(buildHostSpark(undefined, now).mem, new Array(60).fill(null));
+    const { cpu } = buildHostSpark([row(last - 60 * 60_000, 9, 9), row(last + 60_000, 9, 9)], now);
+    assert.ok(cpu.every((v) => v === null));
   });
 });
