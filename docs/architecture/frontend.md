@@ -28,6 +28,7 @@ Design rationale for OpenDockWatch's `public/**`: the _why_ behind non-obvious d
 - [Pause and the match strip](#pause-and-the-match-strip)
 - [Log viewer colours](#log-viewer-colours)
 - [App theme](#app-theme)
+- [Type scale](#type-scale)
 - [Resources tab](#resources-tab)
 - [Hosts tab](#hosts-tab)
 - [Navigation](#navigation)
@@ -191,6 +192,14 @@ Two things about it are easy to get wrong. `normalizeOpenPanes` **validates on t
 ## App theme
 
 **The app theme** (`lib/appTheme.js`, Settings → Appearance → Theme) is Dark, Light or Match system, in `localStorage` under `odw:appTheme`, applied as `data-theme` on the root. **Dark is the default, not system**: an existing install should not change colour under anyone who never asked. The light block in `style.css` overrides the same custom properties `:root` declares and nothing else — every rule in the file reads tokens, which is why the one-off literals that used to sit in individual rules (`#23262e` hover, `#202535` selected row, the `rgba(255,255,255,…)` hairlines and the black shadows, now `--tint-rgb`/`--shadow-rgb`) were all lifted into `:root` first. **It is deliberately not white**: page `#e2e6eb`, panels a step lighter at `#eceff3`, so a dashboard left open all day doesn't glare. Every hue is a darker step than its dark twin, chosen so each clears 4.5:1 as text on `--panel`, since `--ok`/`--warn`/`--accent` are used as text in ~100 rules and the dark values drop to ~2.3:1 on a light surface. **`theme-boot.js` is a classic script in `<head>` of both pages**, not a module: modules are deferred, so a light-theme user would see a dark flash on every load. It cannot import `appTheme.js`, so it restates the storage key and the resolution rule, and `test/appTheme.test.js` runs it in a `vm` sandbox against `resolveScheme` for every stored value and system preference. **Cytoscape cannot read CSS custom properties** — its stylesheet is plain values on a canvas — so `graph/style.js` is `cyStyleFor(scheme)` over `GRAPH_PALETTES`, and `applyAppTheme` dispatches `odw:themechange` (only on a real change) which `FlowView` answers with `restyleGraph`. `FlowView` is `v-show`, so it is mounted to hear a switch made in Settings. The node overlay (`nodeHtmlLabel`) is DOM and follows the properties on its own — which is why its CPU/RAM bars now say `var(--accent)`/`var(--seq-mem)` rather than interpolating a hex. `CY_STYLE` remains as `cyStyleFor('dark')` for the tests. "Match system" re-applies on an OS-level switch through `watchSystemScheme`, started and stopped by the root.
+
+## Type scale
+
+**Every `font-size` in `style.css` is one of 11, 12, 13, 14, 16, 20 or 26px, and `test/typeScale.test.js` fails on anything else.** The stylesheet had drifted to 14 distinct sizes between 8 and 26px, and the sub-11px labels (axis ticks, sort arrows, legends) were hard to read. 26px is the single display size, used by `.host-tile-value`.
+
+14px stays as the body size rather than moving to 13 or 16, because the List view Actions column width was measured against it (see [List rows: actions and cells](#list-rows-actions-and-cells)). Changing it means re-measuring.
+
+Two groups are exempt, each listed explicitly in the test. Flow node HTML labels and service badges (every selector containing `.cy-node` or `.svc-badge`) live in Cytoscape graph space, so they scale with zoom, and `graph/svgExport.js` mirrors their pixel sizes. The log pane header controls feed the measured `@container log-panel` breakpoints (see [Log panel header breakpoints](#log-panel-header-breakpoints)), so resizing one means re-measuring those. The test also fails if an exempt selector no longer exists, so the list cannot rot.
 
 ## Resources tab
 
