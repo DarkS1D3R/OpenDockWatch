@@ -11,6 +11,7 @@ import {
 } from '../lib/containerSort.js';
 import { rowActions, groupActions, actionLabel, shortStatus, memoryCell, portsCell } from '../lib/containerRow.js';
 import { containerProblem, problemSummary } from '../lib/containerProblem.js';
+import { SPARK_IDLE_CPU_PERCENT } from '../constants.js';
 import MiniSpark from './MiniSpark.js';
 
 const SORT_LABELS = { problems: 'Problems first', name: 'Name', cpu: 'CPU', mem: 'Memory', restarts: 'Restarts (1h)' };
@@ -35,6 +36,7 @@ export default {
   emits: ['select', 'action', 'group-action', 'open-logs', 'open-metrics'],
   data() {
     return {
+      sparkIdleCpu: SPARK_IDLE_CPU_PERCENT,
       collapsedGroups: {},
       search: '',
       // { key, dir }; key 'none' is docker's own order. Applied within each group, and remembered
@@ -242,7 +244,7 @@ export default {
                     :aria-label="'CPU history for ' + c.name"
                     @click.stop="$emit('open-metrics', c.id)"
                   >
-                    <mini-spark :samples="metricsFor(c.id).cpu" variant="cpu"></mini-spark>
+                    <mini-spark :samples="metricsFor(c.id).cpu" variant="cpu" :idle-below="sparkIdleCpu"></mini-spark>
                   </button>
                 </div>
               </td>

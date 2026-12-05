@@ -1,4 +1,4 @@
-import { POLL_MS, MAX_POLL_BACKOFF_MS, HIDDEN_POLL_MS } from '../constants.js';
+import { POLL_MS, MAX_POLL_BACKOFF_MS, HIDDEN_POLL_MS, SPARK_IDLE_CPU_PERCENT } from '../constants.js';
 import { apiGetOverview } from '../api.js';
 import { stateEmoji } from '../format.js';
 import MiniSpark from './MiniSpark.js';
@@ -25,6 +25,7 @@ export default {
   emits: ['open-host'],
   data() {
     return {
+      sparkIdleCpu: SPARK_IDLE_CPU_PERCENT,
       rows: null,
       error: null,
       failures: 0,
@@ -153,7 +154,7 @@ export default {
                 <div class="cell-metric-row">
                   <span>{{ cpuLabel(row) }}</span>
                   <span v-if="row.spark" class="host-spark" aria-hidden="true">
-                    <mini-spark :samples="row.spark.cpu" variant="cpu" :slot-count="60"></mini-spark>
+                    <mini-spark :samples="row.spark.cpu" variant="cpu" :slot-count="60" :idle-below="sparkIdleCpu"></mini-spark>
                   </span>
                 </div>
               </td>

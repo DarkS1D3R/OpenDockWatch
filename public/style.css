@@ -546,6 +546,11 @@ body {
      the cell gives it, same as the host tiles - non-uniform scaling is the point, so the line
      always spans the full width regardless of how many samples have accumulated. */
 }
+/* Idle CPU: still drawn so it does not read as "no data", but dimmed. --accent is dark enough on
+   the light panel that 0.4 stays visible there too. */
+.mini-spark-idle .spark-line {
+  opacity: 0.4;
+}
 /* Holds the row's height steady before the first sample arrives, so a freshly loaded list doesn't
    visibly reflow as each container's buffer starts filling. */
 .mini-spark-empty {
