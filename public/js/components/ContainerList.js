@@ -1,9 +1,20 @@
 import { healthColor, healthLabel, formatBytes, iconFor, badgeInnerHtml, badgeTitle, badgeIsTile } from '../format.js';
-import { SORT_KEYS, DEFAULT_SORT_DIR, sortContainers, loadSort, saveSort } from '../lib/containerSort.js';
+import {
+  SORT_KEYS,
+  DEFAULT_SORT_DIR,
+  FIXED_DIR_KEYS,
+  NO_SORT,
+  sortContainers,
+  sortGroups,
+  loadSort,
+  saveSort,
+} from '../lib/containerSort.js';
 import { rowActions, groupActions, actionLabel, shortStatus, memoryCell, portsCell } from '../lib/containerRow.js';
+import { containerProblem, problemSummary } from '../lib/containerProblem.js';
+import { SPARK_IDLE_CPU_PERCENT } from '../constants.js';
 import MiniSpark from './MiniSpark.js';
 
-const SORT_LABELS = { name: 'Name', cpu: 'CPU', mem: 'Memory', restarts: 'Restarts (1h)' };
+const SORT_LABELS = { problems: 'Problems first', name: 'Name', cpu: 'CPU', mem: 'Memory', restarts: 'Restarts (1h)' };
 
 // The List view: containers grouped by compose project, with mini sparklines, Logs, and the
 // start/stop/restart actions that apply to each container's state (lib/containerRow.js). Selection/actions/log-viewer/metrics-modal are owned by the
@@ -25,10 +36,11 @@ export default {
   emits: ['select', 'action', 'group-action', 'open-logs', 'open-metrics'],
   data() {
     return {
+      sparkIdleCpu: SPARK_IDLE_CPU_PERCENT,
       collapsedGroups: {},
       search: '',
-      // { key, dir } or null for docker's own order. Applied within each group - the groups
-      // themselves stay alphabetical - and remembered per browser, see lib/containerSort.js.
+      // { key, dir }; key 'none' is docker's own order. Applied within each group, and remembered
+      // per browser. Only 'problems' also reorders the groups. See lib/containerSort.js.
       sort: loadSort(),
     };
   },
@@ -42,11 +54,25 @@ export default {
             .map(([name, items]) => [name, items.filter((c) => c.name.toLowerCase().includes(q))])
             .filter(([, items]) => items.length)
         : this.groupedContainers;
-      if (!this.sort) return groups;
-      return groups.map(([name, items]) => [name, sortContainers(items, this.sort, this.stats)]);
+      const sorted = groups.map(([name, items]) => [name, sortContainers(items, this.sort, this.stats, this.problemById)]);
+      return sortGroups(sorted, this.sort, this.problemById);
+    },
+    // id -> problem, and group name -> summary, built once per render rather than per row.
+    problemById() {
+      const map = {};
+      for (const [, items] of this.groupedContainers) for (const c of items) map[c.id] = containerProblem(c);
+      return map;
+    },
+    groupProblems() {
+      const map = {};
+      for (const [name, items] of this.filteredGroups) map[name] = problemSummary(items.map((c) => this.problemById[c.id]));
+      return map;
     },
     sortOptions() {
-      return SORT_KEYS.map((key) => ({ key, label: SORT_LABELS[key] }));
+      return [...SORT_KEYS.map((key) => ({ key, label: SORT_LABELS[key] })), { key: NO_SORT.key, label: 'Docker order' }];
+    },
+    canFlipSort() {
+      return !FIXED_DIR_KEYS.includes(this.sort.key);
     },
   },
   methods: {
@@ -56,7 +82,7 @@ export default {
     },
     // The select picks a column and starts it in that column's natural direction.
     onSortSelect(key) {
-      this.setSort(key ? { key, dir: DEFAULT_SORT_DIR[key] } : null);
+      this.setSort(key === NO_SORT.key ? NO_SORT : { key, dir: DEFAULT_SORT_DIR[key] });
     },
     // A header click on the active column flips its direction; on another column it switches to it.
     sortBy(key) {
@@ -64,14 +90,14 @@ export default {
       else this.setSort({ key, dir: DEFAULT_SORT_DIR[key] });
     },
     flipSortDir() {
-      if (this.sort) this.setSort({ key: this.sort.key, dir: this.sort.dir === 'asc' ? 'desc' : 'asc' });
+      if (this.canFlipSort) this.setSort({ key: this.sort.key, dir: this.sort.dir === 'asc' ? 'desc' : 'asc' });
     },
     sortArrow(key) {
-      if (!this.sort || this.sort.key !== key) return '';
+      if (this.sort.key !== key) return '';
       return this.sort.dir === 'asc' ? '▲' : '▼';
     },
     ariaSort(key) {
-      if (!this.sort || this.sort.key !== key) return 'none';
+      if (this.sort.key !== key) return 'none';
       return this.sort.dir === 'asc' ? 'ascending' : 'descending';
     },
     // "Ungrouped" is the synthetic bucket for standalone containers (see app.js's
@@ -142,12 +168,11 @@ export default {
         </div>
         <div class="container-list-sort">
           <label class="muted small" for="container-sort">Sort by</label>
-          <select id="container-sort" :value="sort ? sort.key : ''" @change="onSortSelect($event.target.value)">
-            <option value="">Default</option>
+          <select id="container-sort" :value="sort.key" @change="onSortSelect($event.target.value)">
             <option v-for="o in sortOptions" :key="o.key" :value="o.key">{{ o.label }}</option>
           </select>
           <button
-            v-if="sort"
+            v-if="canFlipSort"
             class="small-btn"
             @click="flipSortDir"
             :title="sort.dir === 'asc' ? 'Ascending - click for descending' : 'Descending - click for ascending'"
@@ -163,6 +188,7 @@ export default {
           <button type="button" class="group-toggle" :aria-expanded="String(!collapsedGroups[groupName])" @click.stop="toggleGroup(groupName)">
             <span class="chevron" :class="{open: !collapsedGroups[groupName]}" aria-hidden="true">&#9656;</span>
             {{ groupName }} <span class="muted">({{ items.length }})</span>
+            <span v-if="groupProblems[groupName]" class="problem-chip" :class="'problem-' + groupProblems[groupName].level">{{ groupProblems[groupName].label }}</span>
           </button>
           <div v-if="isAdmin && isRealGroup(groupName)" class="group-actions" @click.stop title="Batch action for every container in this compose project">
             <button v-for="g in groupActions(items)" :key="g.action" :disabled="!!groupActionInFlight[groupName]" @click="$emit('group-action', groupName, g.action)">{{ g.label }}</button>
@@ -185,9 +211,9 @@ export default {
               v-for="c in items"
               :key="c.id"
               class="row-clickable"
-              :class="{'row-selected': c.id === selectedContainerId}"
+              :class="[{'row-selected': c.id === selectedContainerId}, problemById[c.id] ? 'row-problem-' + problemById[c.id].level : '']"
               tabindex="0"
-              :aria-label="c.name + ', ' + c.status + ' - press Enter for details'"
+              :aria-label="c.name + ', ' + c.status + (problemById[c.id] ? ', problem: ' + problemById[c.id].reason : '') + ' - press Enter for details'"
               @click="$emit('select', c.id)"
               @keydown.enter.self="$emit('select', c.id)"
               @keydown.space.self.prevent="$emit('select', c.id)"
@@ -196,7 +222,8 @@ export default {
               <td class="muted"><span v-if="c.imageUpdate && c.imageUpdate.status === 'outdated'" class="image-update-badge" role="img" aria-label="Newer image available" title="Newer image available">⬆</span>{{ c.image }}</td>
               <td>
                 <div class="status-cell">
-                  <span class="status-text" :class="stateClass(c)" :title="c.status">{{ shortStatus(c.status) }}</span>
+                  <span class="status-text" :class="problemById[c.id] ? 'problem-' + problemById[c.id].level : stateClass(c)" :title="c.status">{{ shortStatus(c.status) }}</span>
+                  <span v-if="problemById[c.id]" class="problem-chip" :class="'problem-' + problemById[c.id].level">{{ problemById[c.id].reason }}</span>
                   <span
                     v-if="c.health"
                     class="health-dot"
@@ -205,7 +232,7 @@ export default {
                     role="img"
                     :aria-label="healthTitle(c.health)"
                   ></span>
-                  <span v-if="c.restartCount1h" class="restart-badge" title="Restarts in the last hour">⟳ {{ c.restartCount1h }}</span>
+                  <span v-if="c.restartCount1h && !(problemById[c.id] && problemById[c.id].kind === 'restarts')" class="restart-badge" title="Restarts in the last hour">⟳ {{ c.restartCount1h }}</span>
                 </div>
               </td>
               <td class="muted">
@@ -217,7 +244,7 @@ export default {
                     :aria-label="'CPU history for ' + c.name"
                     @click.stop="$emit('open-metrics', c.id)"
                   >
-                    <mini-spark :samples="metricsFor(c.id).cpu" variant="cpu"></mini-spark>
+                    <mini-spark :samples="metricsFor(c.id).cpu" variant="cpu" :idle-below="sparkIdleCpu"></mini-spark>
                   </button>
                 </div>
               </td>

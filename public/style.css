@@ -1,3 +1,5 @@
+/* Font sizes use the scale in test/typeScale.test.js (11/12/13/14/16/20/26px).
+   See docs/architecture/frontend.md "Type scale" for the two exemptions. */
 :root {
   color-scheme: dark;
   --bg: #14161a;
@@ -475,7 +477,7 @@ body {
 .spark-axis-tick {
   position: absolute;
   top: 0;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--muted);
   white-space: nowrap;
 }
@@ -543,6 +545,11 @@ body {
   /* The chart is drawn in a 100x30 viewBox (lib/spark.js's fixed bounds) and squashed to whatever
      the cell gives it, same as the host tiles - non-uniform scaling is the point, so the line
      always spans the full width regardless of how many samples have accumulated. */
+}
+/* Idle CPU: still drawn so it does not read as "no data", but dimmed. --accent is dark enough on
+   the light panel that 0.4 stays visible there too. */
+.mini-spark-idle .spark-line {
+  opacity: 0.4;
 }
 /* Holds the row's height steady before the first sample arrives, so a freshly loaded list doesn't
    visibly reflow as each container's buffer starts filling. */
@@ -947,7 +954,7 @@ table.containers th.sortable:hover {
   padding-top: 0;
 }
 .sort-arrow {
-  font-size: 10px;
+  font-size: 11px;
 }
 .container-list-sort {
   display: flex;
@@ -1039,6 +1046,52 @@ table.containers td:nth-child(7) {
 }
 .row-clickable:hover {
   background: var(--raised);
+}
+/* Problem rows (lib/containerProblem.js): a left accent bar plus a faint tint, both mixed from the
+   theme's own state colours. Hover deepens the tint; a selected row takes its own background (below)
+   but keeps the bar, so it still reads as a problem. */
+.row-problem-critical {
+  background: color-mix(in srgb, var(--unhealthy) 9%, transparent);
+}
+.row-problem-warning {
+  background: color-mix(in srgb, var(--warn) 9%, transparent);
+}
+.row-problem-critical:hover {
+  background: color-mix(in srgb, var(--unhealthy) 16%, transparent);
+}
+.row-problem-warning:hover {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+}
+.row-problem-critical td:first-child {
+  box-shadow: inset 4px 0 0 var(--unhealthy);
+}
+.row-problem-warning td:first-child {
+  box-shadow: inset 4px 0 0 var(--warn);
+}
+.status-text.problem-critical {
+  color: var(--unhealthy);
+  font-weight: 600;
+}
+.status-text.problem-warning {
+  color: var(--warn);
+  font-weight: 600;
+}
+.problem-chip {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 10px;
+  border: 1px solid currentColor;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.problem-chip.problem-critical {
+  color: var(--unhealthy);
+  background: color-mix(in srgb, var(--unhealthy) 14%, transparent);
+}
+.problem-chip.problem-warning {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
 }
 .row-selected {
   background: var(--row-selected) !important;
@@ -1463,7 +1516,7 @@ table.containers td:nth-child(7) {
 .host-usage-legend {
   gap: 8px;
   padding: 3px 0 0;
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .detail-panel {
@@ -2401,7 +2454,7 @@ table.containers td:nth-child(7) {
 }
 .login-card h1 {
   margin: 0 0 6px;
-  font-size: 22px;
+  font-size: 20px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2588,7 +2641,7 @@ table.containers td:nth-child(7) {
   letter-spacing: 0;
 }
 .logs-tab-group-search {
-  font-size: 10px;
+  font-size: 11px;
   text-transform: none;
   letter-spacing: 0;
   padding: 1px 6px;
@@ -2790,7 +2843,7 @@ button.log-pane-main-btn.active:hover {
 }
 .settings-section-heading {
   margin: 0 0 6px;
-  font-size: 15px;
+  font-size: 16px;
 }
 .checkbox-grid {
   display: grid;
@@ -3077,6 +3130,11 @@ table.hosts-table tr:last-child td {
 }
 .host-name {
   font-weight: 600;
+}
+/* The Hosts-tab sparkline: the same chart as the List view, minus the button that opens a modal. */
+.cell-metric-row > .host-spark {
+  flex: 0 1 120px;
+  min-width: 60px;
 }
 .host-kind {
   margin-left: 6px;

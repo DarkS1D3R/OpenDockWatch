@@ -9,6 +9,14 @@ export function padSlots(samples, len) {
   return pad > 0 ? [...Array(pad).fill(null), ...samples] : samples;
 }
 
+// True when a series has real samples and every one is under the idle threshold - distinct from
+// "no data" (no real samples), which MiniSpark shows as an empty cell, not a dimmed line.
+export function isIdleSeries(samples, idleBelow) {
+  if (!Number.isFinite(idleBelow)) return false;
+  const real = samples.filter((v) => v != null);
+  return real.length > 0 && real.every((v) => v < idleBelow);
+}
+
 // x/y (in the 100x30 viewBox) plus the raw value for one sample - shared by sparkPaths (draws
 // the whole line) and hoverPoints (one point on demand at whatever index the mouse is over), so
 // both agree on exactly the same coordinate mapping.

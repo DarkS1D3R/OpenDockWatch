@@ -31,6 +31,8 @@ export const MAX_POLL_BACKOFF_MS = 60_000;
 // then (visibilitychange wakes it the moment the tab is looked at again); this is only so a tab
 // that was hidden before a host was selected still comes to life on its own.
 export const HIDDEN_POLL_MS = 30_000;
+// CPU % below which a container's sparkline counts as idle (dimmed, drawn flat) - see MiniSpark.
+export const SPARK_IDLE_CPU_PERCENT = 0.1;
 export const MAX_LOG_LINES = 3000;
 // The "All" log option loads LOG_PAGE_LINES, then another page each time the user scrolls to an end
 // of what is loaded. The window holds at most LOG_WINDOW_LINES: a page added at one end drops the

@@ -8,6 +8,30 @@ before(async () => {
   spark = await import(pathToFileURL(path.join(__dirname, '..', 'public', 'js', 'lib', 'spark.js')));
 });
 
+test('isIdleSeries', async (t) => {
+  await t.test('is idle when every real value is under the threshold', () => {
+    assert.equal(spark.isIdleSeries([0, 0, 0], 0.1), true);
+    assert.equal(spark.isIdleSeries([0, 0.09, 0.02], 0.1), true);
+  });
+  await t.test('is not idle once any value reaches the threshold', () => {
+    assert.equal(spark.isIdleSeries([0, 0.1, 0], 0.1), false);
+    assert.equal(spark.isIdleSeries([0, 5], 0.1), false);
+  });
+  await t.test('ignores nulls', () => {
+    assert.equal(spark.isIdleSeries([null, 0, null, 0.01], 0.1), true);
+    assert.equal(spark.isIdleSeries([null, 3, null], 0.1), false);
+  });
+  await t.test('no real values is no data, not idle', () => {
+    assert.equal(spark.isIdleSeries([], 0.1), false);
+    assert.equal(spark.isIdleSeries([null, null], 0.1), false);
+  });
+  await t.test('without a finite threshold nothing is idle', () => {
+    assert.equal(spark.isIdleSeries([0, 0], null), false);
+    assert.equal(spark.isIdleSeries([0, 0], undefined), false);
+    assert.equal(spark.isIdleSeries([0, 0], NaN), false);
+  });
+});
+
 test('padSlots', async (t) => {
   await t.test('left-pads with null up to the target length', () => {
     assert.deepEqual(spark.padSlots([1, 2], 5), [null, null, null, 1, 2]);

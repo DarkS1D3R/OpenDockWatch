@@ -38,6 +38,7 @@ Rules for changing `public/**`. Each rule below is a must-keep, and many are tes
 - Cytoscape can't read CSS variables, so its colours come from `cyStyleFor(scheme)` in `graph/style.js`.
 - `theme-boot.js` is a classic `<head>` script that restates the storage key, and it is tested against `resolveScheme`.
 - Chart colours are a validated categorical set. Re-validate them with the `dataviz` skill; don't eyeball.
+- Font sizes come from the scale 11/12/13/14/16/20/26px, enforced by `test/typeScale.test.js`. Flow node labels and log-header controls are exempt ([Type scale](../docs/architecture/frontend.md#type-scale)).
 
 ## Flow graph
 
