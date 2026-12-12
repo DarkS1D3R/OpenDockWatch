@@ -4,6 +4,7 @@ const { parseByteString } = require('./docker');
 // The module object too, for getRestartPolicy - a destructured binding would be a copy taken at
 // require time, out of reach of test/alerts.test.js stubbing it afterwards.
 const docker = require('./docker');
+const hostDriver = require('./hostDriver');
 const hosts = require('./hosts');
 
 const COOLDOWN_MS = 10 * 60 * 1000;
@@ -759,7 +760,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function restartedByPolicy(host, containerId, wait) {
   await wait(PODMAN_RESTART_WAIT_MS);
-  const status = await docker.getContainerStatus(host, containerId);
+  const status = await hostDriver.getContainerStatus(host, containerId);
   return status === 'running' || status === 'restarting';
 }
 
@@ -772,7 +773,7 @@ async function checkCleanExit(event, { wait = sleep } = {}) {
   if (wasKilledRecently(hostId, containerId, ts)) return;
   const host = hosts.getHost(hostId);
   if (!host) return;
-  const policy = await docker.getRestartPolicy(host, containerId);
+  const policy = await hostDriver.getRestartPolicy(host, containerId);
   if (!KEEP_RUNNING_POLICIES.has(policy)) return;
   if (docker.hostEngine(hostId) === 'podman' && !(await restartedByPolicy(host, containerId, wait))) return;
   if (mutedByRule('unexpected_exit', event)) return;

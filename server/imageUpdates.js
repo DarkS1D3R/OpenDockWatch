@@ -5,6 +5,7 @@ const db = require('./db');
 const logger = require('./logger');
 // Module objects, not destructured, so test/imageUpdates.test.js can stub them.
 const docker = require('./docker');
+const hostDriver = require('./hostDriver');
 const registry = require('./registry');
 const metricsCollector = require('./metricsCollector');
 const { loadHosts } = require('./hosts');
@@ -93,9 +94,9 @@ async function runCheck(host, { force }) {
   const snapshot = metricsCollector.getSnapshot(host.id);
   if (!snapshot || !snapshot.reachable) return null;
   const containerIds = (snapshot.containers || []).map((c) => c.id);
-  const images = await docker.getContainerImages(host, containerIds);
+  const images = await hostDriver.getContainerImages(host, containerIds);
   const imageIds = [...new Set([...images.values()].map((i) => i.imageId))];
-  const repoDigests = await docker.getImageRepoDigests(host, imageIds);
+  const repoDigests = await hostDriver.getImageRepoDigests(host, imageIds);
 
   const checks = new Map();
   const sshHost = docker.isSshHost(host);

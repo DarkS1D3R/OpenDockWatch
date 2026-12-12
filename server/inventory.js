@@ -1,6 +1,6 @@
 // The Resources tab: images, volumes and networks per host, read-only. Refreshed in the background
 // and served from memory, because `system df -v` can outlast a request (see docs/architecture/server.md).
-const docker = require('./docker');
+const hostDriver = require('./hostDriver');
 const logger = require('./logger');
 
 // A view older than this is refreshed when someone next looks at it. On demand only - nothing
@@ -39,7 +39,7 @@ function refresh(host) {
   if (state.inFlight) return state.inFlight;
   state.startedAt = Date.now();
   const live = () => states.get(host.id) === state; // a host edit/delete mid-refresh drops the result
-  const dfPart = docker.getInventoryDf(host).then(
+  const dfPart = hostDriver.getInventoryDf(host).then(
     (df) => {
       if (!live()) return;
       Object.assign(state, { df, dfTs: Date.now(), dfError: null });
@@ -50,7 +50,7 @@ function refresh(host) {
       logger.warn('inventory.df.failed', { host: host.id, error: state.dfError });
     }
   );
-  const netPart = docker.getNetworks(host).then(
+  const netPart = hostDriver.getNetworks(host).then(
     (networks) => {
       if (!live()) return;
       Object.assign(state, { networks, networksTs: Date.now(), networksError: null });

@@ -6,6 +6,7 @@ Design rationale for OpenDockWatch's `server/**`: the _why_ behind non-obvious d
 
 - [Route layout](#route-layout)
 - [Docker CLI shell-out and remote hosts](#docker-cli-shell-out-and-remote-hosts)
+- [Host driver](#host-driver)
 - [Compose-group actions](#compose-group-actions)
 - [Compose scripts](#compose-scripts)
 - [Logger and secret redaction](#logger-and-secret-redaction)
@@ -58,6 +59,14 @@ Design rationale for OpenDockWatch's `server/**`: the _why_ behind non-obvious d
 ## Docker CLI shell-out and remote hosts
 
 **The server shells out to the `docker` CLI** (`server/docker.js`, via `child_process.execFile`/`spawn`) rather than talking to the Engine API or a Docker SDK. Every function takes a `host` object and prefixes its args with `-H <dockerHost>` when set (`hostArgs()`); a `null`/absent `dockerHost` means the local socket. This is _why_ remote hosts work at all: `-H ssh://user@host` is resolved by the Docker CLI itself using normal SSH key/config, so there's no separate tunneling code to maintain. Hosts are defined in `config/hosts.json` (gitignored, copy from `hosts.example.json`), each with an optional `edges: [{from,to,label}]` list for relationships Docker itself can't see. Hosts can also be added/edited/removed live from the Settings panel (admin-only, `/api/settings/hosts`) — `server/hosts.js`'s `saveHosts()` rewrites the file and the route calls `metricsCollector.addHost/removeHost` and `eventWatcher.addHost/removeHost` for just that one host, so a new SSH host starts being monitored immediately with no process restart (edits are a `removeHost` + `addHost` pair rather than an in-place update, since reconnecting is simpler than diffing what changed). The image's `/etc/ssh/ssh_config.d/opendockwatch.conf` (written by the `Dockerfile`) turns on SSH connection multiplexing (`ControlMaster`/`ControlPersist 10m`) globally, so the several `docker` calls each remote host gets per 5s poll ride one persistent SSH connection instead of opening their own — pure infra, no code involved, since the CLI just shells out to system `ssh`. `checkHost`/`testHostConnection` (the latter backing Settings' "Test connection" button, surfacing real `ssh`/`docker` stderr instead of a boolean) get a longer timeout for SSH hosts than the local-socket default (`checkTimeoutMs()`), since that's the one call that has to pay a slow link's connection-setup cost before multiplexing makes everything after it cheap.
+
+## Host driver
+
+`server/hostDriver.js` is the one place that decides which implementation serves a host. Every function that takes a `host` and talks to its daemon (`listContainers`, `getStats`, `streamLogs`, `containerAction` and the rest of its exports) is called as `hostDriver.X(host, ...)`, never on `docker` directly. Today `driverFor(host)` always returns the `docker` module. It exists so a later phase can send API-connected agent hosts to a different implementation without touching the callers.
+
+Each wrapper looks the implementation up **at call time** (`driverFor(host)[name](host, ...args)`), not once at require time. Tests stub functions with `t.mock.method(docker, 'listContainers', ...)` after the modules are loaded, and a binding captured early would never see the stub.
+
+Pure parsers and per-`hostId` bookkeeping (`parseStatsLine`, `computeIoRates`, `cachedHostInfo`, `hostEngine`, `forgetHost`, `noteHostFailure`, `iconHintFor` and similar) stay on `docker.js`: they take no host object, or only an in-memory id key, and never reach a daemon. `test/hostDriver.test.js` derives the host-touching list from `hostDriver`'s exports and fails if any other `server/` file calls one of them on `docker`.
 
 ## Compose-group actions
 

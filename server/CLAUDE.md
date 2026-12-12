@@ -6,6 +6,7 @@ Rules for changing `server/**`. Each rule below is a must-keep, and most are tes
 
 - `index.js`: app setup only (security headers, session, static assets, `/login`, `/healthz`, `/metrics`, vitals, boot/shutdown).
 - `routes/`: one router per area, mounted at `/` on `api`: `session`, `hostData`, `activity`, `settings`, `containers`. `middleware.js` holds the param guards and timeouts. `dashboardData.js` holds the dashboard-bundle builders and their caches.
+- `hostDriver.js`: per-host dispatch in front of `docker.js`; callers use it for every host-touching call.
 - `docker.js`: every docker CLI call (`execFile`/`spawn`, `-H <dockerHost>` per host via `hostArgs()`), plus the exported pure parsers.
 - Background jobs: `eventWatcher.js` (`docker events`), `metricsCollector.js` (5s poll plus the derived-interval disk poll), `statsWatcher.js` (`docker stats` stream). The first two share their lifecycle code through `restartingWatcher.js`.
 - `alerts.js`: the rule engine and webhook delivery. `db.js`: one better-sqlite3 database. `auth.js`: sessions and the admin/viewer roles. `watchdog.js`: stall detection and self-exit. `logger.js`: all log output.
@@ -47,7 +48,8 @@ Rules for changing `server/**`. Each rule below is a must-keep, and most are tes
 ## Testability and structure
 
 - Keep docker-output parsing pure and separate from the shell-out, and export it for `test/*.test.js`.
-- Call docker through the module object (`docker.listContainers(...)`), not a destructured binding, so tests can stub it.
+- Call docker through the module object (`docker.parseTop(...)`, `hostDriver.listContainers(...)`), not a destructured binding, so tests can stub it.
+- Anything that takes a `host` and reaches its daemon goes through `hostDriver`, never `docker.X` directly (enforced by `test/hostDriver.test.js`; [why](../docs/architecture/server.md#host-driver)).
 - A host edit is `removeHost` + `addHost`, never an in-place update.
 - Container actions, single or compose-group, go through `performContainerAction`. Its `audit_log` row is what stops the app's own stops from looking like crashes. A compose script writes the same pending row per container before it starts ([why](../docs/architecture/server.md#compose-scripts)).
 - A compose script gets a built env (`scriptEnv`), never `process.env`: the server's env holds the session secret and password hashes.

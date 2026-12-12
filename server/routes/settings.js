@@ -1,7 +1,7 @@
 const express = require('express');
 const { requireAdmin } = require('../auth');
 const { loadHosts, saveHosts, isValidHostId, isValidDockerHostUrl, hasLocalHost } = require('../hosts');
-const { testHostConnection } = require('../docker');
+const hostDriver = require('../hostDriver');
 const db = require('../db');
 const logger = require('../logger');
 const alerts = require('../alerts');
@@ -359,7 +359,7 @@ router.delete('/settings/hosts/:id', requireAdmin, (req, res) => {
 router.post('/settings/hosts/:hostId/test', requireAdmin, requireHost, async (req, res) => {
   const host = req.odwHost;
   try {
-    await testHostConnection(host);
+    await hostDriver.testHostConnection(host);
     res.json({ ok: true });
   } catch (err) {
     dockerError(res, err);

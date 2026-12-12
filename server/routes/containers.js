@@ -1,6 +1,7 @@
 const express = require('express');
 const { requireAdmin } = require('../auth');
-const { streamLogs, downloadLogs, CONTAINER_ACTION_TIMEOUT_MS, MAX_QUEUE_WAIT_MS, LOG_TS_RE } = require('../docker');
+const { CONTAINER_ACTION_TIMEOUT_MS, MAX_QUEUE_WAIT_MS, LOG_TS_RE } = require('../docker');
+const hostDriver = require('../hostDriver');
 // The module object, not a destructured reference, for the calls the compose-group route and
 // performContainerAction make - test/index.test.js mocks them afterwards. See docs/architecture/server.md.
 const docker = require('../docker');
@@ -56,10 +57,9 @@ async function performContainerAction(host, containerId, action, { username, con
   logger.info(`container.${action}.requested`, logFields);
 
   try {
-    // Module object, not the destructured containerAction above - mockable for the same reason
-    // docker.listContainers/getTopologyMeta are, and metricsCollector.pollHost's own docker calls
-    // already go through the module object for the identical reason. See docs/architecture/server.md.
-    await docker.containerAction(host, containerId, action);
+    // Through hostDriver's module object, so tests can stub docker.containerAction and a later
+    // phase can route agent hosts elsewhere. See docs/architecture/server.md#host-driver.
+    await hostDriver.containerAction(host, containerId, action);
     db.updateAuditLogResult(auditId, 'ok', null);
     logger.info(`container.${action}`, { ...logFields, tookMs: Date.now() - startedAt });
     return { ok: true };
@@ -155,7 +155,7 @@ router.post('/hosts/:hostId/compose/:project/:action', requireAdmin, requireHost
 
   let containers;
   try {
-    containers = await docker.listContainers(host);
+    containers = await hostDriver.listContainers(host);
   } catch (err) {
     return dockerError(res, err);
   }
@@ -176,7 +176,7 @@ router.post('/hosts/:hostId/compose/:project/:action', requireAdmin, requireHost
   // back to one unordered level rather than failing the whole group action.
   let edges = [];
   try {
-    const meta = await docker.getTopologyMeta(host, containers);
+    const meta = await hostDriver.getTopologyMeta(host, containers);
     edges = docker.dependsOnEdges(containers, meta.dependsOnRaw);
   } catch (err) {
     logger.warn('compose_group.order.failed', { host: host.id, project, error: err.message });
@@ -226,7 +226,7 @@ router.get('/hosts/:hostId/containers/:id/logs', requireHost, requireContainerId
   res.flushHeaders();
 
   const tail = tailParam(req.query.tail, 200);
-  const child = streamLogs(host, req.params.id, { tail });
+  const child = hostDriver.streamLogs(host, req.params.id, { tail });
   // Each of these is a `docker logs -f` child on the host *and* a held browser connection, and
   // the pair is the app's main way of running out of either. closedBy says which side ended it:
   // 'client' is a normal pane close or tab suspend, 'child' is docker exiting under us.
@@ -307,8 +307,8 @@ router.get('/hosts/:hostId/containers/:id/logs/history', requireHost, requireCon
   try {
     const page =
       before === undefined
-        ? await docker.getLogsAfter(req.odwHost, req.params.id, { after: cursor, limit })
-        : await docker.getLogsBefore(req.odwHost, req.params.id, { before: cursor, limit });
+        ? await hostDriver.getLogsAfter(req.odwHost, req.params.id, { after: cursor, limit })
+        : await hostDriver.getLogsBefore(req.odwHost, req.params.id, { before: cursor, limit });
     res.json(page);
   } catch (err) {
     dockerError(res, err);
@@ -348,7 +348,7 @@ router.get('/hosts/:hostId/compose/:project/logs/search', requireHost, async (re
     let containers = snapshot && snapshot.statsTs ? snapshot.containers : null;
     if (!containers) {
       try {
-        containers = await docker.listContainers(host);
+        containers = await hostDriver.listContainers(host);
       } catch (err) {
         return dockerError(res, err);
       }
@@ -364,7 +364,7 @@ router.get('/hosts/:hostId/compose/:project/logs/search', requireHost, async (re
     const results = await mapLimit(group, LOG_SEARCH_CONCURRENCY, async (c) => {
       const base = { containerId: c.id, containerName: c.name };
       try {
-        return { ...base, ...(await docker.searchLogs(host, c.id, { since, query, limit, deadline })) };
+        return { ...base, ...(await hostDriver.searchLogs(host, c.id, { since, query, limit, deadline })) };
       } catch (err) {
         return { ...base, error: err.stderr || err.message };
       }
@@ -382,7 +382,7 @@ router.get('/hosts/:hostId/containers/:id/logs/download', requireHost, requireCo
   // Container logs routinely carry secrets and customer data, so who exported them and when is
   // audit material, not just diagnostics - the same reason container.start/stop is logged.
   logger.info('logs.download', { host: host.id, container: req.params.id, tail, user: req.session.username });
-  const child = downloadLogs(host, req.params.id, { tail });
+  const child = hostDriver.downloadLogs(host, req.params.id, { tail });
 
   const safeName = (s) => s.replace(/[^a-zA-Z0-9_.-]/g, '_');
   res.set({

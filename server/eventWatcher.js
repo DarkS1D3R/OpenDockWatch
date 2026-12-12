@@ -3,6 +3,7 @@ const { loadHosts } = require('./hosts');
 // test/eventWatcher.test.js swaps it for a fake to drive the restart paths without a daemon. Same
 // reason statsWatcher and metricsCollector reach docker.js that way.
 const docker = require('./docker');
+const hostDriver = require('./hostDriver');
 const db = require('./db');
 const alerts = require('./alerts');
 const logger = require('./logger');
@@ -87,7 +88,7 @@ function ingestEvent(event) {
 // lives here: spawning it and parsing its stdout into ingestEvent calls.
 const watcher = createRestartingWatcher({
   logPrefix: 'events',
-  spawnChild: (host) => docker.streamEvents(host),
+  spawnChild: (host) => hostDriver.streamEvents(host),
   wireChild: (state, child, host) => {
     let buffer = '';
     child.stdout.on('data', (chunk) => {
@@ -100,7 +101,7 @@ const watcher = createRestartingWatcher({
         const event = parseEventLine(trimmed, host);
         if (!event) continue;
         // A bare health event or a (re)start only tells the collector to re-read health on its next
-        // poll (docker.refreshPodmanHealth), which ingests the real transition. Docker hosts ignore it.
+        // poll (hostDriver.refreshPodmanHealth), which ingests the real transition. Docker hosts ignore it.
         if (isBareHealthEvent(event) || event.action === 'start') docker.markHealthDirty(host.id);
         if (!isBareHealthEvent(event)) ingestEvent(event);
       }
@@ -131,7 +132,7 @@ function stop() {
   watcher.stop();
 }
 
-// A health change docker.refreshPodmanHealth found, ingested as the event Docker would have sent.
+// A health change hostDriver.refreshPodmanHealth found, ingested as the event Docker would have sent.
 function healthTransitionEvent(host, container, status, ts = Date.now()) {
   const action = `health_status: ${status}`;
   return {

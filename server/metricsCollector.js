@@ -4,6 +4,7 @@ const { loadHosts } = require('./hosts');
 // branches - which now depend on which of these calls fail - without a docker daemon. The pure
 // helpers below have nothing to mock and stay destructured.
 const docker = require('./docker');
+const hostDriver = require('./hostDriver');
 const { parseMemUsedBytes, computeIoRates, containerCounts, forgetHost: forgetDockerHost } = require('./docker');
 const statsWatcher = require('./statsWatcher');
 const hostUsage = require('./hostUsage');
@@ -151,7 +152,7 @@ async function pollHost(host) {
   // answer for free. The asymmetry is the point: against a host that *is* down, one probe failing
   // fast is cheaper than three calls each waiting out their own timeout, so the probe stays for
   // exactly that case and a host stuck offline never advances past this line.
-  if (!wasReachable && !(await docker.checkHost(host))) {
+  if (!wasReachable && !(await hostDriver.checkHost(host))) {
     markUnreachable(snapshot, host, wasReachable);
     return;
   }
@@ -168,9 +169,9 @@ async function pollHost(host) {
   // poll on a host that is demonstrably still answering, and firing host_unreachable for that
   // would be a worse answer than the probe this replaced used to give.
   const results = await Promise.allSettled([
-    docker.listContainers(host),
-    streamed || docker.getStats(host),
-    cachedInfo || docker.getHostInfo(host),
+    hostDriver.listContainers(host),
+    streamed || hostDriver.getStats(host),
+    cachedInfo || hostDriver.getHostInfo(host),
   ]);
   const failure = results.find((r) => r.status === 'rejected');
 
@@ -210,10 +211,10 @@ async function pollHost(host) {
     snapshot.hostInfo = hostInfo;
     // Not awaited: an inspect only when the container set changed, and a missing hint only costs a
     // badge its runtime logo for one poll - never worth delaying or failing the poll over.
-    docker.refreshIconHints(host, containers).catch(() => {});
+    hostDriver.refreshIconHints(host, containers).catch(() => {});
     // Podman only, same not-awaited shape: health its list and events leave out. See docs/architecture/server.md.
     const byId = new Map(containers.map((c) => [c.id, c]));
-    docker
+    hostDriver
       .refreshPodmanHealth(host, containers, ({ id, status }) => {
         if (byId.has(id)) eventWatcher.ingestEvent(eventWatcher.healthTransitionEvent(host, byId.get(id), status));
       })
@@ -335,7 +336,7 @@ async function pollDiskUsage(host, diskState) {
   if (!snapshot || !snapshot.reachable) return;
   const startedAt = Date.now();
   try {
-    snapshot.diskUsage = await docker.getDiskUsage(host);
+    snapshot.diskUsage = await hostDriver.getDiskUsage(host);
     snapshot.diskUsageError = null;
     diskState.lastDurationMs = Date.now() - startedAt;
     if (diskState.failures > 0) {
