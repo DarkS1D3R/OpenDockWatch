@@ -48,6 +48,7 @@ Rules for changing `public/**`. Each rule below is a must-keep, and many are tes
 
 ## Security and accessibility
 
+- A new API token's plaintext lives only in `SettingsApiTokens`'s `created` state and is cleared on dismiss or unmount; never store it ([why](../docs/architecture/frontend.md#api-tokens-tab)).
 - Logs reach the DOM through `v-html`, so no inline scripts or handlers: put scripts in files (CSP has no `'unsafe-inline'`).
 - `test/a11y.test.js` enforces four rules. A clickable non-button needs role, tabindex and keydown. A symbol-only button needs `aria-label`. An `active` button needs `aria-pressed`/`aria-current`/`aria-expanded`. Every field needs a label. Hide `.btn-label` visually, never with `display:none`. Mouse-only exemptions go in `CLICK_EXEMPT` with their keyboard route.
 

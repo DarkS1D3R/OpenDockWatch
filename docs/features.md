@@ -100,9 +100,13 @@ Nothing here changes anything on the host: there is no prune or remove button. S
 
 ## Settings panel
 
-Instead of (or in addition to) `.env`, an admin account can set the webhook and the resource thresholds from the UI: the ⚙ Settings button in the topbar opens a tabbed panel (General / Alerts / Hosts / Appearance / Audit log; Alerts holds the webhook, thresholds and container rules) to save them, clear an override back to the `.env` default, and (for the webhook) send a test alert. Values saved from the UI are stored in the database and take effect immediately (no restart) — a saved value always wins over `.env`, even set to empty/0 to deliberately disable something `.env` configured. The General tab sets which view (for example Containers › List or Activity › Uptime) the app lands on after login for every user — `DEFAULT_VIEW` in `.env` is the optional config-file equivalent.
+Instead of (or in addition to) `.env`, an admin account can set the webhook and the resource thresholds from the UI: the ⚙ Settings button in the topbar opens a tabbed panel (General / Alerts / Hosts / Appearance / Audit log / API tokens; Alerts holds the webhook, thresholds and container rules) to save them, clear an override back to the `.env` default, and (for the webhook) send a test alert. Values saved from the UI are stored in the database and take effect immediately (no restart) — a saved value always wins over `.env`, even set to empty/0 to deliberately disable something `.env` configured. The General tab sets which view (for example Containers › List or Activity › Uptime) the app lands on after login for every user — `DEFAULT_VIEW` in `.env` is the optional config-file equivalent.
 
 The Appearance tab holds two per-browser preferences, kept in that browser's local storage rather than on the server. **Theme** switches the whole app between Dark (the default), Light, and Match system, which follows the operating system's setting and changes with it. The light theme uses soft greys, not white, so it stays comfortable on a dashboard left open all day. **Log viewer** sets the log panes' own background and text colours from a few presets or a colour picker. Until you pick one, the log follows the app theme: Default with Dark, Paper with Light. Once you pick, your choice is kept in both themes (so a dark log can sit inside a light app), and **Follow app theme** goes back to following.
+
+## API tokens
+
+Settings > API tokens (admin only) creates bearer tokens with a scope of `read`, `logs` or `admin`, shown once when created and revocable at any time. They are accepted only on the agent API (`/api/agent/v1`), never on the dashboard's own API, and only when `AGENT_ENABLED=true` is set. On a headless instance, `npm run create-token -- --name central --scope admin` prints one (`--list` and `--revoke <id>` manage them).
 
 ## Access control
 

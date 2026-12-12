@@ -389,3 +389,22 @@ export async function apiReorderContainerRules(orderedIds) {
     })
   );
 }
+
+export async function apiGetApiTokens() {
+  return jsonOrThrow(await apiFetch('/api/api-tokens'));
+}
+
+// The only response that ever carries a token's plaintext.
+export async function apiCreateApiToken({ name, scope }) {
+  return jsonOrThrow(
+    await apiFetch('/api/api-tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, scope }),
+    })
+  );
+}
+
+export async function apiRevokeApiToken(id) {
+  return jsonOrThrow(await apiFetch(`/api/api-tokens/${id}/revoke`, { method: 'POST' }));
+}

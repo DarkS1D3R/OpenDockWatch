@@ -5,11 +5,11 @@ Rules for changing `server/**`. Each rule below is a must-keep, and most are tes
 ## Map
 
 - `index.js`: app setup only (security headers, session, static assets, `/login`, `/healthz`, `/metrics`, vitals, boot/shutdown).
-- `routes/`: one router per area, mounted at `/` on `api`: `session`, `hostData`, `activity`, `settings`, `containers`. `middleware.js` holds the param guards and timeouts. `dashboardData.js` holds the dashboard-bundle builders and their caches.
+- `routes/`: one router per area, mounted at `/` on `api`: `session`, `hostData`, `activity`, `settings`, `containers`, `apiTokens`. `routes/agent.js` is the exception: bearer-only, mounted on `app` (not `api`) when `AGENT_ENABLED=true`. `middleware.js` holds the param guards and timeouts. `dashboardData.js` holds the dashboard-bundle builders and their caches.
 - `hostDriver.js`: per-host dispatch in front of `docker.js`; callers use it for every host-touching call.
 - `docker.js`: every docker CLI call (`execFile`/`spawn`, `-H <dockerHost>` per host via `hostArgs()`), plus the exported pure parsers.
 - Background jobs: `eventWatcher.js` (`docker events`), `metricsCollector.js` (5s poll plus the derived-interval disk poll), `statsWatcher.js` (`docker stats` stream). The first two share their lifecycle code through `restartingWatcher.js`.
-- `alerts.js`: the rule engine and webhook delivery. `db.js`: one better-sqlite3 database. `auth.js`: sessions and the admin/viewer roles. `watchdog.js`: stall detection and self-exit. `logger.js`: all log output.
+- `alerts.js`: the rule engine and webhook delivery. `db.js`: one better-sqlite3 database. `auth.js`: sessions and the admin/viewer roles. `apiTokens.js`: bearer tokens for the agent API. `watchdog.js`: stall detection and self-exit. `logger.js`: all log output.
 - Feature modules: `uptime.js`, `overview.js`, `inventory.js`, `imageUpdates.js`/`registry.js`/`imageRef.js`, `composeGroup.js`/`composeScripts.js`, `prometheus.js`, `sse.js`, `hosts.js`, `views.js`.
 
 ## Staying responsive (the core constraint)
@@ -35,6 +35,7 @@ Rules for changing `server/**`. Each rule below is a must-keep, and most are tes
 - URL input goes through the `routes/middleware.js` guards (`intParam`, `tailParam`, `requireContainerId`, `requireContainerAction`) before it reaches sqlite or argv. An id starting with `-` would be read as a docker flag.
 - Store the resolved host on `req.odwHost`, never `req.host`. Express's `req.host` is getter-only, so writing to it silently does nothing and the call falls back to the local socket.
 - CSP: `script-src` must never gain `'unsafe-inline'`, and it must keep `'unsafe-eval'` (Vue compiles templates in the browser).
+- An API token is accepted only on `/api/agent/v1`, never on the session `/api`, and `requireApiToken` never reads the session. No route may return `token_hash` or a plaintext token after creation ([why](../docs/architecture/server.md#api-tokens)).
 - `/metrics` returns 404 when `METRICS_TOKEN` is unset, and compares tokens with `timingSafeEqual`.
 
 ## Database (`db.js`)

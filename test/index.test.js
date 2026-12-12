@@ -19,6 +19,8 @@ process.env.AUTH_PASS_HASH = bcrypt.hashSync(ADMIN_PASSWORD, 4);
 process.env.VIEWER_USER = VIEWER_USER;
 process.env.VIEWER_PASS_HASH = bcrypt.hashSync(VIEWER_PASSWORD, 4);
 process.env.SESSION_SECRET = 'index-test-session-secret';
+// Off for this file whatever the developer's .env says; test/agentApi.test.js covers it on.
+process.env.AGENT_ENABLED = 'false';
 
 // Route through an isolated temp file rather than the real data/opendockwatch.db - this file is
 // also the one a running container has open in WAL mode, and mixing a native-Windows process's
@@ -1868,4 +1870,11 @@ test('asset caching', async (t) => {
       assert.ok(res.text.includes(`${PREFIX}/vendor/${v}`), `${v} is not loaded from the pinned prefix`);
     }
   });
+});
+
+test('the agent API is not mounted unless AGENT_ENABLED=true', async () => {
+  const anon = await request(app).get('/api/agent/v1/token');
+  assert.equal(anon.status, 404);
+  const admin = await loginAs(ADMIN_USER, ADMIN_PASSWORD);
+  assert.equal((await admin.get('/api/agent/v1/token')).status, 404);
 });

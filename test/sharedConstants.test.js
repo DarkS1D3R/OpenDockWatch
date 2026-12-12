@@ -57,3 +57,18 @@ test('the alert rules a webhook route can filter on stay identical between serve
     serverRules
   );
 });
+
+// A scope missing from the select can't be chosen; one missing server-side 400s on create. The CLI
+// carries its own copy because loading server/apiTokens.js would open the database. Read from source.
+test('the API token scopes stay identical between server, client and CLI', async () => {
+  const { TOKEN_SCOPES, SCOPE_HELP } = await import(pathToFileURL(path.join(__dirname, '..', 'public', 'js', 'lib', 'apiTokens.js')));
+  const fromSource = (file) => {
+    const source = require('fs').readFileSync(path.join(__dirname, '..', file), 'utf8');
+    const block = source.match(/const SCOPES = \[([\s\S]*?)\];/);
+    assert.ok(block, `SCOPES is no longer a literal array in ${file} - update this test`);
+    return [...block[1].matchAll(/'([a-z]+)'/g)].map((m) => m[1]);
+  };
+  assert.deepEqual(TOKEN_SCOPES, fromSource('server/apiTokens.js'));
+  assert.deepEqual(TOKEN_SCOPES, fromSource('scripts/create-token.js'));
+  assert.deepEqual(Object.keys(SCOPE_HELP), TOKEN_SCOPES);
+});

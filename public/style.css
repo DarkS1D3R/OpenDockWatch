@@ -951,6 +951,16 @@ table.containers th.sortable:hover {
 .audit-pending {
   color: var(--warn);
 }
+/* API tokens tab: a revoked row stays for the record but reads as inactive. */
+.token-revoked {
+  opacity: 0.55;
+}
+.token-created {
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+}
 /* A failed action's docker/ssh stderr sits on its own full-width row under it: it is long, and
    nowrap in a cell would have stretched the whole table to fit one message. */
 .audit-error-row td {

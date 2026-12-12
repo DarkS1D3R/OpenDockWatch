@@ -28,6 +28,8 @@ const { router: settingsRoutes } = require('./routes/settings');
 const sessionRoutes = require('./routes/session');
 const hostDataRoutes = require('./routes/hostData');
 const activityRoutes = require('./routes/activity');
+const apiTokenRoutes = require('./routes/apiTokens');
+const agentRoutes = require('./routes/agent');
 const { version: appVersion } = require('../package.json');
 
 const app = express();
@@ -355,6 +357,17 @@ api.use(hostDataRoutes);
 api.use(activityRoutes);
 api.use(settingsRoutes);
 api.use(containerRoutes);
+api.use(apiTokenRoutes);
+
+// The agent API is bearer-only, so it is mounted before the session-guarded '/api' below and never
+// passes through requireAuth. Off unless AGENT_ENABLED=true (docs/architecture/server.md#api-tokens).
+if (process.env.AGENT_ENABLED === 'true') {
+  app.use('/api/agent/v1', requestTimeout(REQUEST_TIMEOUT_MS), agentRoutes);
+} else {
+  // Answered here rather than left to fall into '/api', whose requireAuth would say 401 and
+  // suggest the route exists behind a login.
+  app.use('/api/agent', (req, res) => res.status(404).json({ error: 'agent API is not enabled' }));
+}
 
 app.use('/api', api);
 
