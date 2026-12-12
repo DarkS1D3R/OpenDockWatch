@@ -13,9 +13,12 @@ const { hostDisplayName, hostOverview, buildHostSpark, sparkWindowStart, SPARK_B
 const imageUpdates = require('../imageUpdates');
 const inventory = require('../inventory');
 const { requireHost, requireContainerId, intParam, dockerError } = require('./middleware');
-const { containersFor, statsFor, hostHistoryFor, topologyFor, dashboardExtrasFor } = require('./dashboardData');
+const { containersFor, statsFor, hostHistoryFor, recentContainerMetricsFor, topologyFor, dashboardExtrasFor } = require('./dashboardData');
 
 const router = express.Router();
+
+// Caps ?backfill on /dashboard - one indexed LIMIT query per running container, sqlite only.
+const MAX_SPARK_BACKFILL = 60;
 
 // The collector already establishes reachability and hostname for every host every POLL_MS -
 // probing again per request meant a CLI spawn (and up to a 20s SSH timeout) per browser poll for
@@ -97,12 +100,11 @@ router.get('/hosts/:hostId/dashboard', requireHost, async (req, res) => {
     const [containers, stats] = await Promise.all([containersFor(host), statsFor(host)]);
     const snapshot = metricsCollector.getSnapshot(host.id);
     const extras = dashboardExtrasFor(host, snapshot && snapshot.statsTs);
-    res.json({
-      containers,
-      stats,
-      metricsHistory: extras.metricsHistory,
-      alerts: extras.alerts,
-    });
+    const body = { containers, stats, metricsHistory: extras.metricsHistory, alerts: extras.alerts };
+    // Only the first poll after a host is picked asks: it seeds the List view's sparklines.
+    const backfill = intParam(req.query.backfill, 0, MAX_SPARK_BACKFILL);
+    if (backfill > 0) body.containerMetricsRecent = recentContainerMetricsFor(host, containers, snapshot && snapshot.statsTs, backfill);
+    res.json(body);
   } catch (err) {
     dockerError(res, err);
   }

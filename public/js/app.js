@@ -15,6 +15,7 @@ import HostsOverview from './components/HostsOverview.js';
 import { parseMemUsedBytes } from './format.js';
 import { scriptRunError } from './lib/containerRow.js';
 import { clearAllOpenPanes } from './lib/logsPersistence.js';
+import { seedMetricsHistory } from './lib/metricsBackfill.js';
 import { VIEW_GROUPS, STATE_FILTER_VIEWS, groupOf, viewForGroup } from './lib/viewGroups.js';
 import { loadLogTheme, applyLogTheme } from './lib/logTheme.js';
 import { loadAppTheme, applyAppTheme, watchSystemScheme, APP_THEME_CHANGE_EVENT } from './lib/appTheme.js';
@@ -135,6 +136,8 @@ const app = createApp({
       diskUsageError: null,
       hostMetricsHistory: [],
       containerMetricsHistory: {},
+      // Set on every host switch: the next /dashboard read also fetches the sparklines' recent history.
+      metricsBackfillPending: true,
 
       alerts: [],
       alertActionError: null,
@@ -300,6 +303,7 @@ const app = createApp({
       this.diskUsageError = null;
       this.hostMetricsHistory = [];
       this.containerMetricsHistory = {};
+      this.metricsBackfillPending = true;
       this.alerts = [];
       this.alertActionError = null;
       this.stopPolling();
@@ -374,11 +378,17 @@ const app = createApp({
       const hostId = this.selectedHostId;
       this.loadingContainers = true;
       try {
-        const data = await apiGetDashboard(hostId);
+        // One short of full: the sample recorded below from this same response completes the buffer.
+        const backfill = this.metricsBackfillPending ? METRICS_HISTORY_LEN - 1 : 0;
+        const data = await apiGetDashboard(hostId, backfill);
         if (this.selectedHostId !== hostId) return;
         this.containers = data.containers;
         this.containersError = null;
         this.stats = data.stats;
+        if (backfill) {
+          seedMetricsHistory(this.containerMetricsHistory, data.containerMetricsRecent, METRICS_HISTORY_LEN - 1);
+          this.metricsBackfillPending = false;
+        }
         this.recordMetricsSample();
         this.hostMetricsHistory = data.metricsHistory.slice(-HOST_METRICS_HISTORY_LEN);
         this.alerts = data.alerts;

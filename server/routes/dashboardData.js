@@ -74,6 +74,14 @@ function hostHistoryFor(hostId, rangeKey, untilMs = null) {
   return db.getHostMetricsHistory(hostId, untilMs - range.sinceMs, range.bucketMs, untilMs);
 }
 
+// Seeds a freshly loaded List view's sparklines. Ends before statsTs (the client records that sample
+// itself); the window spans `count` polls with slack, so pre-restart rows don't join the line.
+function recentContainerMetricsFor(host, containers, statsTs, count) {
+  const untilTs = statsTs || Date.now();
+  const ids = containers.filter((c) => c.state === 'running').map((c) => c.id);
+  return db.getRecentContainerMetrics(host.id, ids, untilTs - count * metricsCollector.POLL_MS * 2, untilTs, count);
+}
+
 async function topologyFor(host) {
   const topology = await getTopology(host, metricsCollector.getSnapshot(host.id));
   const alertCounts = db.getOpenAlertCountsByContainer(host.id);
@@ -102,4 +110,12 @@ function dashboardExtrasFor(host, statsTs) {
   return extras;
 }
 
-module.exports = { containersFor, statsFor, hostHistoryFor, topologyFor, dashboardExtrasFor, forgetDashboardCaches };
+module.exports = {
+  containersFor,
+  statsFor,
+  hostHistoryFor,
+  recentContainerMetricsFor,
+  topologyFor,
+  dashboardExtrasFor,
+  forgetDashboardCaches,
+};

@@ -459,6 +459,14 @@ const stmts = {
     GROUP BY bucket
     ORDER BY bucket ASC
   `),
+  // Newest first so LIMIT keeps the most recent; served by idx_container_metrics_lookup, ORDER BY included.
+  recentContainerMetrics: db.prepare(`
+    SELECT cpu_perc AS cpu, mem_used_bytes AS mem
+    FROM container_metrics
+    WHERE host_id = @hostId AND container_id = @containerId AND ts >= @sinceTs AND ts < @untilTs
+    ORDER BY ts DESC
+    LIMIT @limit
+  `),
   hostMetricsHistory: db.prepare(`
     SELECT
       ${BUCKET_EXPR} AS bucket,
@@ -841,6 +849,17 @@ function getContainerMetricsHistory(hostId, containerId, sinceTs, bucketMs, unti
   return withIoRates(stmts.containerMetricsHistory.all({ hostId, containerId, sinceTs, bucketMs, untilTs }));
 }
 
+// The List view's sparkline backfill: up to `limit` raw samples per container, oldest first, in
+// [sinceTs, untilTs). A container with none is left out. See docs/architecture/server.md.
+function getRecentContainerMetrics(hostId, containerIds, sinceTs, untilTs, limit) {
+  const out = {};
+  for (const containerId of containerIds) {
+    const rows = stmts.recentContainerMetrics.all({ hostId, containerId, sinceTs, untilTs, limit });
+    if (rows.length) out[containerId] = rows.reverse();
+  }
+  return out;
+}
+
 function getHostMetricsHistory(hostId, sinceTs, bucketMs, untilTs = Number.MAX_SAFE_INTEGER) {
   return stmts.hostMetricsHistory.all({ hostId, sinceTs, bucketMs, untilTs });
 }
@@ -981,6 +1000,7 @@ module.exports = {
   countOpenAlerts,
   getOpenAlertCountsByContainer,
   getContainerMetricsHistory,
+  getRecentContainerMetrics,
   getHostMetricsHistory,
   getSetting,
   setSetting,

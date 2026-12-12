@@ -237,7 +237,6 @@ export default {
               </td>
               <td class="muted">
                 <div class="cell-metric-row">
-                  <span>{{ statFor(c.id).cpuPerc || '—' }}</span>
                   <button
                     class="mini-spark-btn"
                     :title="sparkTitle(c.id, 'cpu')"
@@ -246,11 +245,11 @@ export default {
                   >
                     <mini-spark :samples="metricsFor(c.id).cpu" variant="cpu" :idle-below="sparkIdleCpu"></mini-spark>
                   </button>
+                  <span class="metric-value">{{ statFor(c.id).cpuPerc || '—' }}</span>
                 </div>
               </td>
               <td class="muted">
                 <div class="cell-metric-row">
-                  <span :title="statFor(c.id).memUsage">{{ memoryCell(c.id) || '—' }}</span>
                   <button
                     class="mini-spark-btn"
                     :title="sparkTitle(c.id, 'mem')"
@@ -259,6 +258,7 @@ export default {
                   >
                     <mini-spark :samples="metricsFor(c.id).mem" variant="mem"></mini-spark>
                   </button>
+                  <span class="metric-value" :title="statFor(c.id).memUsage">{{ memoryCell(c.id) || '—' }}</span>
                 </div>
               </td>
               <td class="muted" :title="c.ports">{{ portsCell(c.ports) }}</td>

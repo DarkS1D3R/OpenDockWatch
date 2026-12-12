@@ -1403,6 +1403,48 @@ test('GET /hosts/:hostId/dashboard', async (t) => {
     assert.ok(allHosts.body.length > bundle.body.alerts.length, 'the unscoped read returned no more, so scoping proves nothing here');
   });
 
+  // ?backfill seeds the List view's sparklines on the first poll after a host switch. Seeded so it
+  // has something to get wrong: a row at exactly statsTs (the client records that one itself), one
+  // outside the window (pre-restart), and rows for the exited container, which has no sparkline.
+  await t.test('?backfill adds recent samples for running containers only, ending before statsTs', async (t2) => {
+    withSnapshot(t2);
+    const statsTs = SNAPSHOT.statsTs;
+    const row = (containerId, ts, cpuPerc) => ({
+      hostId,
+      containerId,
+      ts,
+      cpuPerc,
+      memUsedBytes: 1000 + cpuPerc,
+      memPerc: 1,
+      netRxBytes: 0,
+      netTxBytes: 0,
+      blockReadBytes: 0,
+      blockWriteBytes: 0,
+    });
+    db.insertMetrics([
+      row('aaaaaaaaaaaa', statsTs - 3_600_000, 99),
+      row('aaaaaaaaaaaa', statsTs - 10_000, 1),
+      row('aaaaaaaaaaaa', statsTs - 5000, 2),
+      row('aaaaaaaaaaaa', statsTs, 3),
+      row('bbbbbbbbbbbb', statsTs - 5000, 7),
+    ]);
+    const agent = await loginAs(ADMIN_USER, ADMIN_PASSWORD);
+
+    const plain = await agent.get(`/api/hosts/${hostId}/dashboard`);
+    assert.ok(!('containerMetricsRecent' in plain.body), 'a normal poll must not pay for the backfill');
+
+    const { body } = await agent.get(`/api/hosts/${hostId}/dashboard?backfill=5`);
+    assert.deepEqual(body.containerMetricsRecent, {
+      aaaaaaaaaaaa: [
+        { cpu: 1, mem: 1001 },
+        { cpu: 2, mem: 1002 },
+      ],
+    });
+
+    const junk = await agent.get(`/api/hosts/${hostId}/dashboard?backfill=-3`);
+    assert.ok(!('containerMetricsRecent' in junk.body), 'an invalid count should mean no backfill');
+  });
+
   await t.test('a viewer can read it - it replaced four routes a viewer could already read', async (t2) => {
     withSnapshot(t2);
     const agent = await loginAs(VIEWER_USER, VIEWER_PASSWORD);

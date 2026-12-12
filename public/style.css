@@ -533,10 +533,18 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Tabular digits so a value's width only changes when it gains a digit, not per glyph. */
+.cell-metric-row > .metric-value {
+  font-variant-numeric: tabular-nums;
+}
+/* The faint full-width baseline is the chart's track: the part a new container's line hasn't
+   reached yet reads as "not sampled yet" rather than as a chart that stops partway. Inset shadow,
+   not a border, so it adds no height and paints under the line and area. */
 .mini-spark {
   display: block;
   width: 100%;
   height: 20px;
+  box-shadow: inset 0 -1px 0 rgba(var(--tint-rgb), 0.12);
 }
 .mini-spark-svg {
   width: 100%;
@@ -557,7 +565,6 @@ body {
   display: block;
   width: 100%;
   height: 100%;
-  border-bottom: 1px solid rgba(var(--tint-rgb), 0.08);
 }
 /* A button rather than a div: this is the click target that opens the metrics modal, so it should
    be reachable and operable from the keyboard like every other action in the row. Stripped back to

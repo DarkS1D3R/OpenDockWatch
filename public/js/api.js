@@ -71,8 +71,10 @@ export async function apiGetContainers(hostId, { fresh = false } = {}) {
 // the server already holds in memory. Four serial fetches per cycle spent four round trips and
 // four of the browser's ~6 connections on it; see docs/architecture/frontend.md. Topology stays separate (it can
 // shell out) and the caller runs it alongside this one rather than after it.
-export async function apiGetDashboard(hostId) {
-  return jsonOrThrow(await apiFetch(`/api/hosts/${hostId}/dashboard`));
+// backfill > 0 also asks for that many recent samples per running container (containerMetricsRecent).
+export async function apiGetDashboard(hostId, backfill = 0) {
+  const query = backfill > 0 ? `?backfill=${backfill}` : '';
+  return jsonOrThrow(await apiFetch(`/api/hosts/${hostId}/dashboard${query}`));
 }
 
 export async function apiGetTopology(hostId) {
