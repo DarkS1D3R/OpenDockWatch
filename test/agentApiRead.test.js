@@ -232,6 +232,7 @@ test.describe('/info', () => {
     assert.equal(res.body.agentVersion, version);
     assert.equal(res.body.apiVersion, 1);
     assert.ok(res.body.capabilities.includes('events'));
+    assert.ok(res.body.capabilities.includes('actions'));
     assert.deepEqual(res.body.host, { id: 'edge-local', name: 'Edge Local' });
     assert.equal(res.body.engine, 'podman');
     assert.ok(res.body.serverTime >= before);

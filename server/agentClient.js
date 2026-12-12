@@ -31,6 +31,9 @@ const limits = {
   pendingPollMs: 2_000,
   pendingMaxMs: 5 * 60_000,
   maxBodyBytes: 32 * 1024 * 1024,
+  // Longer than the agent's own budget for one action (its docker call plus queue wait), so it answers first.
+  actionTimeoutMs: docker.CONTAINER_ACTION_TIMEOUT_MS + docker.MAX_QUEUE_WAIT_MS + 3_000,
+  maxActionConcurrent: 4,
 };
 
 const states = new Map(); // hostId -> per-host connection state
@@ -48,7 +51,10 @@ function newState(id, parsed) {
     url,
     transport: url.protocol === 'https:' ? https : http,
     agent: new Agent({ keepAlive: true, maxSockets: limits.maxConcurrent + 2 }),
+    // Actions never reuse a socket: a stale keep-alive reset on a POST would leave its outcome ambiguous.
+    actionAgent: new Agent({ keepAlive: false }),
     pools: {
+      actions: { active: 0, queue: [], max: () => limits.maxActionConcurrent },
       main: { active: 0, queue: [], max: () => limits.maxConcurrent },
       logs: { active: 0, queue: [], max: () => limits.maxLogConcurrent },
     },
@@ -65,6 +71,7 @@ function stateFor(host) {
   let state = states.get(host.id);
   if (state && state.base !== parsed.url) {
     state.agent.destroy();
+    state.actionAgent.destroy();
     state = null;
   }
   if (!state) {
@@ -141,7 +148,7 @@ function statusError(state, pathname, status, body) {
 
 // One GET, bounded in time and size. Never follows a redirect: a 3xx is an error, so the token cannot
 // be sent anywhere the admin did not enter. Resolves { status, body }; rejects on transport failure.
-function rawGet(state, token, pathname, query, timeoutMs) {
+function rawGet(state, token, pathname, query, timeoutMs, { method = 'GET', actor = null } = {}) {
   return new Promise((resolve, reject) => {
     const search = query ? `?${new URLSearchParams(query)}` : '';
     let settled = false;
@@ -156,9 +163,15 @@ function rawGet(state, token, pathname, query, timeoutMs) {
         hostname: state.url.hostname.replace(/^\[|\]$/g, ''),
         port: state.url.port,
         path: `${API_PREFIX}${pathname}${search}`,
-        method: 'GET',
-        agent: state.agent,
-        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', 'User-Agent': 'OpenDockWatch-central' },
+        method,
+        agent: method === 'GET' ? state.agent : state.actionAgent,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+          'User-Agent': 'OpenDockWatch-central',
+          ...(actor ? { 'X-ODW-Actor': actor } : {}),
+          ...(method === 'GET' ? {} : { 'Content-Length': '0' }),
+        },
       },
       (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400) {
@@ -195,7 +208,11 @@ function rawGet(state, token, pathname, query, timeoutMs) {
     const timer = setTimeout(() => {
       finish(
         reject,
-        agentError(`agent at ${state.url.host} did not answer ${pathname} within ${timeoutMs}ms`, { timedOut: true, transport: true })
+        agentError(`agent at ${state.url.host} did not answer ${pathname} within ${timeoutMs}ms`, {
+          timedOut: true,
+          transport: true,
+          sent: true,
+        })
       );
       req.destroy();
     }, timeoutMs);
@@ -213,15 +230,16 @@ function track(host, err) {
   return undefined;
 }
 
-async function send(host, state, token, pathname, { query, timeoutMs = limits.requestTimeoutMs, pool = 'main' } = {}) {
+async function send(host, state, token, pathname, { query, timeoutMs = limits.requestTimeoutMs, pool = 'main', method, actor } = {}) {
   await acquire(state, pool);
   let res;
   try {
-    res = await rawGet(state, token, pathname, query, timeoutMs);
+    res = await rawGet(state, token, pathname, query, timeoutMs, { method, actor });
   } catch (err) {
     state.meta = null;
     state.lastError = err.message;
-    track(host, err);
+    // A slow action timing out says nothing about the host's reachability; the poll decides that.
+    if (!(method === 'POST' && err.timedOut)) track(host, err);
     throw err;
   } finally {
     release(state, pool);
@@ -322,6 +340,7 @@ function forgetHost(hostId) {
     }
   }
   state.agent.destroy();
+  state.actionAgent.destroy();
 }
 
 function cidPath(id, suffix) {
@@ -488,12 +507,63 @@ const getImageRepoDigests = (host, ids) => idMap(host, '/repo-digests', ids, IMA
 async function refreshIconHints() {}
 async function refreshPodmanHealth() {}
 
-function unsupported(what) {
-  return agentError(`${what} is not supported on agent hosts yet`, { unsupported: true });
+// One POST, never retried. A timeout or a reset after the request left means the action may have run.
+async function post(host, pathname, { timeoutMs, actor, needs }) {
+  const state = stateFor(host);
+  const token = secrets.getToken(host.id);
+  const meta = await ensureCompatible(host, state, token);
+  requireCapability(meta, needs);
+  try {
+    const res = await send(host, state, token, pathname, { method: 'POST', pool: 'actions', timeoutMs, actor });
+    track(host, null);
+    return res;
+  } catch (err) {
+    if (err.sent || err.code === 'ECONNRESET') {
+      throw agentError(`agent at ${state.url.host} did not confirm the action; the result is unknown, check the container's state`, {
+        resultUnknown: true,
+      });
+    }
+    throw err;
+  }
 }
 
-async function containerAction() {
-  throw unsupported('Container actions');
+const ACTION_CAPABILITY_HINT = "this agent's version does not run actions; upgrade it";
+
+async function withActionsCapability(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err.code === 'ECAPABILITY') throw agentError(ACTION_CAPABILITY_HINT, { code: 'ECAPABILITY' });
+    throw err;
+  }
+}
+
+// `actor` is the central user, sent as X-ODW-Actor for the agent's audit row (information, not authentication).
+async function containerAction(host, id, action, { actor } = {}) {
+  await withActionsCapability(() => post(host, cidPath(id, action), { timeoutMs: limits.actionTimeoutMs, actor, needs: 'actions' }));
+}
+
+// Worst case one container per level, a batch each; the agent answers first by sizing the same way plus slack.
+function composeTimeoutMs(containerCount) {
+  return Math.max(60_000, containerCount * (docker.CONTAINER_ACTION_TIMEOUT_MS + docker.MAX_QUEUE_WAIT_MS)) + 10_000;
+}
+
+// The whole group in one call, so the agent can run its own script. Resolves { status, body } (200 or 202).
+async function composeGroupAction(host, project, action, { actor, containerCount = 1 } = {}) {
+  const res = await withActionsCapability(() =>
+    post(host, `/compose/${encodeURIComponent(project)}/${encodeURIComponent(action)}`, {
+      timeoutMs: composeTimeoutMs(containerCount),
+      actor,
+      needs: 'actions',
+    })
+  );
+  return { status: res.status, body: res.body };
+}
+
+// The agent's last script run for a project (what the UI polls after a 202), or null.
+async function composeScriptStatus(host, project) {
+  const res = await get(host, `/compose/${encodeURIComponent(project)}/script/status`, { needs: 'actions' });
+  return res.body && res.body.run ? res.body.run : null;
 }
 // `docker.searchLogs`, one container: the agent takes a relative budget, since its clock is not ours.
 async function searchLogs(host, id, { since, query, limit, deadline }) {
@@ -790,6 +860,7 @@ function streamEvents(host, { since } = {}) {
 
 module.exports = {
   limits,
+  _states: states,
   SUPPORTED_API_VERSION,
   getMeta,
   getFacts,
@@ -804,6 +875,9 @@ module.exports = {
   testDraftConnection,
   streamEvents,
   containerAction,
+  composeGroupAction,
+  composeScriptStatus,
+  composeTimeoutMs,
   getContainerStatus,
   getRestartPolicy,
   getContainerInspect,

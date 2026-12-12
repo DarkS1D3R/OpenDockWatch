@@ -11,7 +11,9 @@ const hostDriver = require('../hostDriver');
 const docker = require('../docker');
 const metricsCollector = require('../metricsCollector');
 const inventory = require('../inventory');
-const { requireContainerId, CONTAINER_ID_RE, dockerError, tailParam, intParam } = require('./middleware');
+const composeScripts = require('../composeScripts');
+const { requireContainerId, requireContainerAction, CONTAINER_ID_RE, dockerError, tailParam, intParam } = require('./middleware');
+const { handleContainerAction, handleComposeGroup } = require('./containers');
 const { version: agentVersion } = require('../../package.json');
 
 // The agent API: bearer-token only, mounted outside the session-guarded `/api` (see index.js).
@@ -33,7 +35,10 @@ const CAPABILITIES = [
   'top',
   'events',
   'logs',
+  'actions',
 ];
+// The central's user as it names itself in X-ODW-Actor: information for the audit row, not identity.
+const ACTOR_RE = /^[A-Za-z0-9._@+-]{1,64}$/;
 const MAX_IDS = 500;
 // Under REQUEST_TIMEOUT_MS, so a slow call answers 202 instead of a 504.
 const SLOW_WAIT_MS = 40_000;
@@ -329,6 +334,33 @@ router.get(
     }
   })
 );
+
+// The audit username: the token's name, plus the header's actor when it is well formed. A bad header
+// is dropped silently (and never logged): it must not be able to refuse an action or forge a line.
+function auditUsername(req) {
+  const actor = req.get('x-odw-actor');
+  return typeof actor === 'string' && ACTOR_RE.test(actor) ? `${req.apiToken.name} (via ${actor})` : req.apiToken.name;
+}
+
+const actions = [requireApiToken('admin'), requireServedHost];
+
+// The same handlers as the UI routes (their audit rows and crash suppression), under the token's identity.
+router.post('/containers/:id/:action', ...actions, requireContainerId, requireContainerAction, (req, res) =>
+  handleContainerAction(req, res, { username: auditUsername(req), actor: null })
+);
+
+function requireProjectName(req, res, next) {
+  if (!composeScripts.PROJECT_RE.test(req.params.project)) return res.status(400).json({ error: 'invalid compose project name' });
+  next();
+}
+
+router.post('/compose/:project/:action', ...actions, requireProjectName, requireContainerAction, (req, res) =>
+  handleComposeGroup(req, res, { username: auditUsername(req) })
+);
+
+router.get('/compose/:project/script/status', ...actions, requireProjectName, (req, res) => {
+  res.json({ run: composeScripts.getRun(req.odwHost.id, req.params.project) });
+});
 
 // `since` is unix ms; garbage is a 400 rather than a silent full replay.
 router.get('/events', requireApiToken('read'), requireServedHost, (req, res) => {

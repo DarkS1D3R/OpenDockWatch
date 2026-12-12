@@ -1,5 +1,5 @@
 // Admin-provided start/stop scripts for a compose project, found by convention under
-// COMPOSE_SCRIPTS_DIR/<hostId>/<project>/<action>.sh. Local host only for now. See
+// COMPOSE_SCRIPTS_DIR/<hostId>/<project>/<action>.sh. Local host only; an agent host runs its own. See
 // docs/architecture/server.md#compose-scripts.
 const fs = require('fs');
 const path = require('path');
@@ -155,6 +155,7 @@ function runSucceeded(run) {
 
 module.exports = {
   SCRIPT_ACTIONS,
+  PROJECT_RE,
   scriptsDir,
   resolveScript,
   runScript,

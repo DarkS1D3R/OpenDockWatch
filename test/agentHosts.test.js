@@ -218,10 +218,6 @@ test.describe('hostDriver dispatch', () => {
     for (const name of names) assert.equal(typeof agentClient[name], 'function', name);
   });
 
-  test('container actions are not supported yet and fail with an error the callers already handle', async () => {
-    await assert.rejects(agentClient.containerAction(agent, 'abc', 'stop'), { message: /not supported on agent hosts yet/ });
-  });
-
   test('the stats stream is inert: it never prints, and closes when killed', async () => {
     const child = agentClient.streamStats(agent);
     let data = false;

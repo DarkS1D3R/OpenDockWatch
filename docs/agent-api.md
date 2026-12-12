@@ -75,7 +75,8 @@ A failed call answers `{ "error": "<message>" }`: `400` for a bad parameter, `40
     "inspect",
     "top",
     "events",
-    "logs"
+    "logs",
+    "actions"
   ],
   "host": { "id": "local", "name": "Edge 01" },
   "engine": "docker",
@@ -113,3 +114,13 @@ Scope `logs` or `admin`; a `read` token gets `403` on all five. The parameters a
 - **`/logs/history`** returns `{ lines, more }`; **`/containers/:id/logs/search`** returns `{ lines, matched, timedOut }` for one container. `since` is an ISO UTC timestamp and `budgetMs` (at most 30000) how long the scan may run, a length of time because the caller's clock is not the agent's.
 - **`/compose/:project/logs/search`** is the dashboard route's whole answer (`project`, `query`, `sinceMinutes`, `searched`, `matches`, `matched`, `truncated`, `failed`, `timedOut`), an unknown project is `404`, and at most two searches run at once on the agent (`429` beyond). A central uses the per-container form, because its own route already fans out over the project.
 - The agent logs `logs.download` and `logs.search` with the token name, never the search query.
+
+### Actions
+
+Scope `admin` only: a `logs` or `read` token gets `403` on all three, and nothing runs. Both POST routes take no body.
+
+- **`POST /containers/:id/:action`** (`start`, `stop` or `restart`) answers `200 { "ok": true }`, or `502 { "error": "<docker's message>" }` when the action failed. An unknown action or an id that could be read as a flag is a `400`. It goes through the agent's own action code, so the agent writes its own audit row and its alerts treat the stop as manual.
+- **`POST /compose/:project/:action`** acts on the whole compose project. With no script it answers `200 { project, action, results: [{ containerId, containerName, ok, error? }] }`, one entry per container, run dependency-first (reversed for `stop`). If the agent has a script for the project and action (`COMPOSE_SCRIPTS_DIR/<agent's host id>/<project>/<action>.sh`, on the agent), it runs that instead and answers `202 { project, action, script }` at once. `404` for an unknown project, `409` while a script for it is still running, `400` for a project name that is not a valid compose name.
+- **`GET /compose/:project/script/status`** answers `{ run }`, the last script run for the project (`null` if none; memory only), with `running`, `exitCode`, `timedOut`, `error` and the last 16 KiB of `output`. Scope `admin`, because the output can carry anything the script prints.
+- **`X-ODW-Actor`** (optional request header) names the user on the calling side. The agent records the audit username as `<token name> (via <actor>)`, or just the token name without it. The value is information, not authentication: anyone holding the token can send any name. It must match `[A-Za-z0-9._@+-]{1,64}`; anything else is dropped without an error (the action still runs) and is never written to a log.
+- A POST is not idempotent: do not retry one after a timeout. A slow stop can take tens of seconds, so give the call longer than the agent's own limit (about 45 seconds for one container; compose actions size their own).

@@ -5,11 +5,11 @@ const SCOPE_RANK = { read: 0, logs: 1, admin: 2 };
 // What an agent token needs for each capability. Logs and actions also need the central side below.
 const NEEDS_SCOPE = { logs: 'logs', actions: 'admin', top: 'admin', unmaskedInspect: 'admin' };
 
-// What this central can do through an agent. Phase 5 sets actions to true.
-export const AGENT_SUPPORT = { logs: true, actions: false, top: true, unmaskedInspect: true };
+// What this central can do through an agent.
+export const AGENT_SUPPORT = { logs: true, actions: true, top: true, unmaskedInspect: true };
 
 // What the agent must list in its /info capabilities, checked once the central has read them (a null list is unknown).
-const NEEDS_AGENT_CAPABILITY = { logs: 'logs' };
+const NEEDS_AGENT_CAPABILITY = { logs: 'logs', actions: 'actions' };
 
 export function scopeAtLeast(scope, needed) {
   return Object.hasOwn(SCOPE_RANK, scope) && SCOPE_RANK[scope] >= SCOPE_RANK[needed];

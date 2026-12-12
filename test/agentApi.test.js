@@ -208,3 +208,33 @@ test('failed token attempts are rate limited per IP, successes are not counted',
   const blocked = await request(app).get('/api/agent/v1/token').set('Authorization', `Bearer ${token}`);
   assert.equal(blocked.status, 429);
 });
+
+// The agent router's counterpart of index.test.js's requireAdmin walk: every non-GET route is guarded by
+// the bearer scope check. There is no CSRF layer to exempt: a bearer header is never sent by a browser on its own.
+test('every non-GET agent route refuses a logs and a read token with 403 and no token with 401', async () => {
+  const agentRouter = require('../server/routes/agent');
+  const routes = [];
+  for (const layer of agentRouter.stack) {
+    if (!layer.route) continue;
+    for (const method of Object.keys(layer.route.methods))
+      if (method !== 'get' && method !== 'head') routes.push({ method, path: layer.route.path });
+  }
+  assert.ok(routes.length >= 2, `expected the action routes, found ${routes.length}`);
+  const admin = await loginAs(ADMIN_USER, ADMIN_PASSWORD);
+  const logs = await mintToken(admin, 'logs', 'walk-logs');
+  const read = await mintToken(admin, 'read', 'walk-read');
+  for (const { method, path: routePath } of routes) {
+    const url = `/api/agent/v1${routePath.replace(/:\w+/g, 'abc')}`;
+    assert.equal((await request(app)[method](url)).status, 401, `${method} ${routePath} without a token`);
+    assert.equal(
+      (await request(app)[method](url).set('Authorization', `Bearer ${logs.token}`)).status,
+      403,
+      `${method} ${routePath} with logs`
+    );
+    assert.equal(
+      (await request(app)[method](url).set('Authorization', `Bearer ${read.token}`)).status,
+      403,
+      `${method} ${routePath} with read`
+    );
+  }
+});

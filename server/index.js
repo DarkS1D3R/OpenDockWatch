@@ -152,6 +152,8 @@ const SLOW_ROUTE_OVERRIDES = [
   { re: /\/compose\/[^/]+\/logs\/search$/, ms: REQUEST_TIMEOUT_MS },
   { re: /\/containers\/[^/]+\/(start|stop|restart)$/, ms: CONTAINER_ACTION_TIMEOUT_MS },
   { re: /\/disk-usage(\/images)?$/, ms: DISK_USAGE_TIMEOUT_MS },
+  { re: /^\/api\/agent\/v1\/containers\/[^/]+\/(start|stop|restart)$/, ms: CONTAINER_ACTION_TIMEOUT_MS },
+  { re: /^\/api\/agent\/v1\/compose\/[^/]+\/(start|stop|restart)$/, ms: REQUEST_TIMEOUT_MS },
   { re: /^\/api\/agent\/v1\/(inventory\/df|networks)$/, ms: REQUEST_TIMEOUT_MS },
   { re: /^\/api\/agent\/v1\/containers\/[^/]+\/logs\/search$/, ms: REQUEST_TIMEOUT_MS },
 ];

@@ -58,6 +58,7 @@ Rules for changing `server/**`. Each rule below is a must-keep, and most are tes
 - Anything that takes a `host` and reaches its daemon goes through `hostDriver`, never `docker.X` directly (enforced by `test/hostDriver.test.js`; [why](../docs/architecture/server.md#host-driver)).
 - A host edit is `removeHost` + `addHost`, never an in-place update.
 - Container actions, single or compose-group, go through `performContainerAction`. Its `audit_log` row is what stops the app's own stops from looking like crashes. A compose script writes the same pending row per container before it starts ([why](../docs/architecture/server.md#compose-scripts)).
+- An action on an agent host is never retried, and a timeout reports "result unknown", never success or failure. A compose-group action on an agent host is forwarded whole, with a pending audit row per container written first ([why](../docs/architecture/server.md#actions-through-an-agent)).
 - A compose script gets a built env (`scriptEnv`), never `process.env`: the server's env holds the session secret and password hashes.
 - An alert setting resolves `.env` default < DB value. The DB value wins even when it's empty or 0.
 - Constants the client mirrors (`ALERT_RULES`, `VALID_VIEWS` in `views.js`, the history ranges) are checked by `test/sharedConstants.test.js`. Change both sides together.

@@ -794,3 +794,285 @@ test.describe('logs through an agent host, end to end', () => {
     assert.ok(row.agent.capabilities.includes('logs'));
   });
 });
+
+test.describe('actions through an agent host, end to end', () => {
+  const composeScripts = require('../server/composeScripts');
+  const agentCompose = require('../server/agentCompose');
+  const logger = require('../server/logger');
+  const central = () => ({ id: 'edge-12', name: 'Edge 12', type: 'agent', agentUrl, edges: [] });
+  const savedHosts = [{ id: 'edge-local', name: 'Edge Local', dockerHost: null, edges: [] }];
+  const CID = 'abc123def456';
+  let logsToken;
+  let scriptsDir;
+
+  const auditFor = (hostId) => db.getAuditLog(hostId, { limit: 50 });
+  const until = async (cond) => {
+    for (let i = 0; i < 300 && !cond(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(cond(), 'condition not met in time');
+  };
+  // A raw POST at the agent, the way a client other than the central would send it.
+  function postAgent(urlPath, bearer, headers = {}) {
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        `${agentUrl}${urlPath}`,
+        { method: 'POST', headers: { Authorization: `Bearer ${bearer}`, ...headers } },
+        (res) => {
+          let text = '';
+          res.setEncoding('utf8');
+          res.on('data', (d) => (text += d));
+          res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }));
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+  }
+
+  test.before(() => {
+    hosts.saveHosts([...savedHosts, central()]);
+    require('../server/secrets').setToken('edge-12', token);
+    logsToken = db.createApiToken({ name: 'central-logs', scope: 'logs' }).token;
+    scriptsDir = fs.mkdtempSync(path.join(TMP, 'scripts-'));
+    fs.mkdirSync(path.join(scriptsDir, 'edge-local', 'shop'), { recursive: true });
+    fs.writeFileSync(path.join(scriptsDir, 'edge-local', 'shop', 'stop.sh'), '#!/bin/sh\nexit 0\n');
+  });
+  test.after(() => {
+    hosts.saveHosts(savedHosts);
+    agentClient.forgetHost('edge-12');
+    delete process.env.COMPOSE_SCRIPTS_DIR;
+  });
+  test.beforeEach((t) => {
+    agentClient.forgetHost('edge-12');
+    delete process.env.COMPOSE_SCRIPTS_DIR;
+    t.mock.method(docker, 'listContainers', async () => fixtures.containers);
+    t.mock.method(docker, 'iconHintFor', () => null);
+    t.mock.method(docker, 'getTopologyMeta', async () => fixtures.topologyMeta);
+    t.mock.method(metricsCollector, 'getSnapshot', () => null);
+  });
+
+  test('a stop round-trips: audit rows on both sides, the agent’s naming the central user', async (t) => {
+    const calls = [];
+    t.mock.method(docker, 'containerAction', async (h, id, action) => calls.push([h.id, id, action]));
+    const res = await adminSession.post(`/api/hosts/edge-12/containers/${CID}/stop`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, { ok: true });
+    assert.deepEqual(calls, [['edge-local', CID, 'stop']], 'the agent ran it once, against its own host');
+    const mine = auditFor('edge-12').find((r) => r.action === 'stop');
+    assert.equal(mine.username, 'host-test-admin');
+    assert.equal(mine.result, 'ok');
+    const theirs = auditFor('edge-local').find((r) => r.action === 'stop' && r.container_id === CID);
+    assert.equal(theirs.username, 'central (via host-test-admin)');
+    assert.equal(theirs.result, 'ok');
+  });
+
+  test('a failed action carries the agent’s docker error back, and both rows say error', async (t) => {
+    t.mock.method(docker, 'containerAction', async () => {
+      throw Object.assign(new Error('x'), { stderr: 'No such container: abc' });
+    });
+    const res = await adminSession.post(`/api/hosts/edge-12/containers/${CID}/restart`);
+    assert.equal(res.status, 502);
+    assert.match(res.body.error, /No such container/);
+    assert.equal(auditFor('edge-12').find((r) => r.action === 'restart').result, 'error');
+    assert.equal(auditFor('edge-local').find((r) => r.action === 'restart').result, 'error');
+  });
+
+  test('a compose action reaches the agent once; the central writes a pending row per container first', async (t) => {
+    const calls = [];
+    t.mock.method(docker, 'containerAction', async (h, id, action) => {
+      // At this moment the central's row must already exist and still be pending.
+      calls.push([id, action, auditFor('edge-12').find((r) => r.action === 'restart' && r.container_id === id).result]);
+    });
+    const res = await adminSession.post('/api/hosts/edge-12/compose/shop/restart');
+    assert.equal(res.status, 200);
+    assert.equal(res.body.project, 'shop');
+    assert.deepEqual(
+      res.body.results.map((r) => [r.containerId, r.ok]),
+      [[CID, true]]
+    );
+    assert.deepEqual(calls, [[CID, 'restart', 'pending']]);
+    assert.equal(auditFor('edge-12').find((r) => r.action === 'restart').result, 'ok');
+    assert.equal(auditFor('edge-local').find((r) => r.action === 'restart').username, 'central (via host-test-admin)');
+  });
+
+  test('a compose script runs on the agent from its own COMPOSE_SCRIPTS_DIR, and the central rows resolve when it ends', async (t) => {
+    process.env.COMPOSE_SCRIPTS_DIR = scriptsDir;
+    agentCompose.timing.pollMs = 20;
+    t.after(() => (agentCompose.timing.pollMs = 2000));
+    const started = [];
+    t.mock.method(composeScripts, 'runScript', ({ host, project, action, scriptPath, onDone }) => {
+      started.push({ host: host.id, scriptPath });
+      const run = {
+        action,
+        running: true,
+        startedAt: Date.now(),
+        finishedAt: null,
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        error: null,
+        output: '',
+      };
+      composeScripts._runs.set(`${host.id}\0${project}`, run);
+      setTimeout(() => {
+        Object.assign(run, { running: false, finishedAt: Date.now(), exitCode: 0 });
+        onDone(run);
+      }, 80);
+      return run;
+    });
+    t.mock.method(docker, 'containerAction', async () => assert.fail('a script replaces the per-container actions'));
+    const res = await adminSession.post('/api/hosts/edge-12/compose/shop/stop');
+    assert.equal(res.status, 202);
+    assert.equal(res.body.script.running, true);
+    assert.equal(started.length, 1);
+    assert.equal(started[0].host, 'edge-local');
+    assert.ok(started[0].scriptPath.startsWith(fs.realpathSync(scriptsDir)), 'the script came from the agent’s directory');
+    const pending = auditFor('edge-12').find((r) => r.action === 'stop' && r.container_id === CID);
+    assert.equal(pending.result, 'pending');
+    const status = await adminSession.get('/api/hosts/edge-12/compose/shop/script/status');
+    assert.equal(status.status, 200);
+    assert.equal(status.body.run.action, 'stop');
+    await until(() => auditFor('edge-12').find((r) => r.action === 'stop' && r.container_id === CID).result === 'ok');
+    await until(() => auditFor('edge-local').find((r) => r.action === 'stop' && r.container_id === CID).result === 'ok');
+  });
+
+  test('a logs-scope token is refused on both action routes and nothing runs', async (t) => {
+    t.mock.method(docker, 'containerAction', async () => assert.fail('must not run'));
+    assert.equal((await postAgent(`/api/agent/v1/containers/${CID}/stop`, logsToken)).status, 403);
+    assert.equal((await postAgent('/api/agent/v1/compose/shop/stop', logsToken)).status, 403);
+    const readToken = db.createApiToken({ name: 'ro', scope: 'read' }).token;
+    assert.equal((await postAgent(`/api/agent/v1/containers/${CID}/stop`, readToken)).status, 403);
+    assert.equal((await postAgent(`/api/agent/v1/containers/${CID}/stop`, 'odw_nope')).status, 401);
+    assert.equal(docker.containerAction.mock.callCount(), 0);
+  });
+
+  test('through the central, a logs token reads as a clean refusal naming the scope', async (t) => {
+    t.mock.method(docker, 'containerAction', async () => assert.fail('must not run'));
+    require('../server/secrets').setToken('edge-12', logsToken);
+    try {
+      const res = await adminSession.post(`/api/hosts/edge-12/containers/${CID}/stop`);
+      assert.equal(res.status, 502);
+      assert.match(res.body.error, /403.*scope is too low/);
+      assert.equal(auditFor('edge-12').find((r) => r.action === 'stop' && r.result === 'error') !== undefined, true);
+    } finally {
+      require('../server/secrets').setToken('edge-12', token);
+    }
+  });
+
+  test('a bad X-ODW-Actor is dropped: the action runs, the audit row carries the token name only, the logs never echo it', async (t) => {
+    t.mock.method(docker, 'containerAction', async () => {});
+    const seen = [];
+    t.mock.method(logger, 'info', (event, fields) => seen.push(JSON.stringify({ event, fields })));
+    const evil = 'x; DROP TABLE<script>';
+    const res = await postAgent(`/api/agent/v1/containers/${CID}/start`, token, { 'X-ODW-Actor': evil });
+    assert.equal(res.status, 200);
+    const row = auditFor('edge-local').find((r) => r.action === 'start' && r.container_id === CID);
+    assert.equal(row.username, 'central');
+    assert.ok(!seen.join('\n').includes('DROP'));
+    const ok = await postAgent(`/api/agent/v1/containers/${CID}/start`, token, { 'X-ODW-Actor': 'alice@example.com' });
+    assert.equal(ok.status, 200);
+    assert.ok(auditFor('edge-local').some((r) => r.username === 'central (via alice@example.com)'));
+  });
+
+  test('an action that outlasts the central’s wait says the result is unknown, and is not retried', async (t) => {
+    let runs = 0;
+    t.mock.method(docker, 'containerAction', async () => {
+      runs += 1;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    const saved = agentClient.limits.actionTimeoutMs;
+    agentClient.limits.actionTimeoutMs = 80;
+    t.after(() => (agentClient.limits.actionTimeoutMs = saved));
+    const res = await adminSession.post(`/api/hosts/edge-12/containers/${CID}/stop`);
+    assert.equal(res.status, 502);
+    assert.match(res.body.error, /result is unknown, check the container's state/);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(runs, 1);
+    assert.equal(auditFor('edge-12').find((r) => r.action === 'stop' && r.result === 'error').container_id, CID);
+  });
+
+  test('an agent without the actions capability is refused with the upgrade message', async () => {
+    const stub = http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url.endsWith('/info'))
+        return res.end(JSON.stringify({ agentVersion: '0.1.0', apiVersion: 1, capabilities: ['info', 'logs'] }));
+      if (req.url.endsWith('/token')) return res.end(JSON.stringify({ name: 'old', scope: 'admin' }));
+      res.statusCode = 500;
+      res.end('{}');
+    });
+    await new Promise((resolve) => stub.listen(0, '127.0.0.1', resolve));
+    try {
+      const old = { id: 'edge-13', type: 'agent', agentUrl: `http://127.0.0.1:${stub.address().port}`, edges: [] };
+      require('../server/secrets').setToken('edge-13', token);
+      await assert.rejects(hostDriver.containerAction(old, CID, 'stop'), { message: /does not run actions; upgrade it/ });
+      await assert.rejects(agentClient.composeGroupAction(old, 'shop', 'stop'), { message: /does not run actions; upgrade it/ });
+    } finally {
+      agentClient.forgetHost('edge-13');
+      stub.closeAllConnections();
+      stub.close();
+    }
+  });
+});
+
+test.describe('a forwarded compose script outliving its host entry', () => {
+  const agentCompose = require('../server/agentCompose');
+  const composeScripts = require('../server/composeScripts');
+  const savedHosts = [{ id: 'edge-local', name: 'Edge Local', dockerHost: null, edges: [] }];
+  const entry = (url) => ({ id: 'edge-14', name: 'Edge 14', type: 'agent', agentUrl: url, edges: [] });
+  test.beforeEach((t) => {
+    agentCompose.timing.pollMs = 20;
+    t.after(() => {
+      agentCompose.timing.pollMs = 2000;
+      hosts.saveHosts(savedHosts);
+      agentClient.forgetHost('edge-14');
+    });
+    t.mock.method(composeScripts, 'getRun', () => ({ running: true }));
+    t.mock.method(docker, 'listContainers', async () => fixtures.containers);
+    t.mock.method(docker, 'iconHintFor', () => null);
+    t.mock.method(metricsCollector, 'getSnapshot', () => null);
+  });
+
+  async function start(newEntry) {
+    hosts.saveHosts([...savedHosts, entry(agentUrl)]);
+    require('../server/secrets').setToken('edge-14', token);
+    agentClient.forgetHost('edge-14');
+    const started = hosts.getHost('edge-14');
+    // Drive watchScript through forwardGroupAction's own 202 path.
+    const orig = agentClient.composeGroupAction;
+    agentClient.composeGroupAction = async () => ({ status: 202, body: { script: {} } });
+    try {
+      await agentCompose.forwardGroupAction({
+        host: started,
+        project: 'shop',
+        action: 'stop',
+        groupContainers: fixtures.containers,
+        username: 'u',
+      });
+    } finally {
+      agentClient.composeGroupAction = orig;
+    }
+    hosts.saveHosts(newEntry === null ? savedHosts : [...savedHosts, newEntry]);
+  }
+  const rows = () => db.getAuditLog('edge-14', { limit: 50 }).filter((r) => r.action === 'stop');
+  const settled = async () => {
+    for (let i = 0; i < 100 && rows().some((r) => r.result === 'pending'); i++) await new Promise((r) => setTimeout(r, 20));
+  };
+
+  test('removed: rows resolve to error and no client state is recreated', async () => {
+    await start(null);
+    await settled();
+    assert.ok(rows().every((r) => r.result === 'error' && /removed or changed/.test(r.error)));
+    assert.equal(agentClient._states.has('edge-14'), false);
+  });
+
+  test('re-added at another URL: the new host’s live state is untouched', async () => {
+    await start(entry('http://127.0.0.1:9'));
+    const live = agentClient._states;
+    agentClient.forgetHost('edge-14');
+    hosts.saveHosts([...savedHosts, entry('http://127.0.0.1:9')]);
+    await hostDriver.checkHost(hosts.getHost('edge-14')).catch(() => {});
+    const before = live.get('edge-14');
+    await settled();
+    assert.equal(agentClient._states.get('edge-14'), before, 'the poller did not replace the live state');
+    assert.ok(rows().every((r) => r.result === 'error'));
+  });
+});
