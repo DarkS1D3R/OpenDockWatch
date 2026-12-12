@@ -108,6 +108,10 @@ The Appearance tab holds two per-browser preferences, kept in that browser's loc
 
 Settings > API tokens (admin only) creates bearer tokens with a scope of `read`, `logs` or `admin`, shown once when created and revocable at any time. They are accepted only on the agent API (`/api/agent/v1`), never on the dashboard's own API, and only when `AGENT_ENABLED=true` is set. The read endpoints and their response shapes are listed in [agent-api.md](agent-api.md). On a headless instance, `npm run create-token -- --name central --scope admin` prints one (`--list` and `--revoke <id>` manage them).
 
+## Agent hosts
+
+A host can be another OpenDockWatch instance with `AGENT_ENABLED=true`, reached over HTTP(S) with an API token instead of SSH. It gets the same views as any host (List, Flow, Logs, Activity, Uptime, Resources, alerts, history) and container and compose actions, limited by the token's scope. `AGENT_ONLY=true` runs the remote side headless, with no dashboard or login. Setup, tokens, HTTPS through a reverse proxy and troubleshooting: [hosts.md](hosts.md#opendockwatch-agent-hosts).
+
 ## Access control
 
 - Actions are limited to `start` / `stop` / `restart` — no `rm`, by design.

@@ -14,6 +14,7 @@ Design rationale for OpenDockWatch's `server/**`: the _why_ behind non-obvious d
 - [Compose scripts](#compose-scripts)
 - [Actions through an agent](#actions-through-an-agent)
 - [Agent transport security](#agent-transport-security)
+- [Agent-only mode](#agent-only-mode)
 - [Logger and secret redaction](#logger-and-secret-redaction)
 - [What gets logged](#what-gets-logged)
 - [Pure parsing functions in docker.js](#pure-parsing-functions-in-dockerjs)
@@ -76,7 +77,7 @@ Pure parsers and per-`hostId` bookkeeping (`parseStatsLine`, `computeIoRates`, `
 
 ## Agent API
 
-**The agent endpoints are a thin, versioned remote form of the `hostDriver` functions, so the central's future `agentClient.js` can return exactly what `docker.js` returns and nothing above `hostDriver` needs to know which kind of host it has.** The contract is [`docs/agent-api.md`](../agent-api.md); `test/agentApiRead.test.js` asserts for each endpoint that the JSON equals the stubbed function's result, which is what stops the two sides drifting. Two things cannot be verbatim: a `Map` (`getContainerImages`, `getImageRepoDigests`) goes out as an object, and the container rows gain `iconHint`, which only the agent can learn.
+**The agent endpoints are a thin, versioned remote form of the `hostDriver` functions, so the central's `agentClient.js` can return exactly what `docker.js` returns and nothing above `hostDriver` needs to know which kind of host it has.** The contract is [`docs/agent-api.md`](../agent-api.md); `test/agentApiRead.test.js` asserts for each endpoint that the JSON equals the stubbed function's result, which is what stops the two sides drifting. Two things cannot be verbatim: a `Map` (`getContainerImages`, `getImageRepoDigests`) goes out as an object, and the container rows gain `iconHint`, which only the agent can learn.
 
 **One host, chosen per request.** The API serves the host with no `dockerHost`, or the one `AGENT_HOST_ID` names if it is a `unix://` host (`server/agentHost.js`). An `ssh://` host is refused, so an agent never relays to a third machine and a stolen token reaches one daemon, not a network. It reads `hosts.js` on every request so a config reload applies, and answers 503 with the reason when nothing qualifies.
 
@@ -153,6 +154,14 @@ Pure parsers and per-`hostId` bookkeeping (`parseStatsLine`, `computeIoRates`, `
 **Plain HTTP is a per-host opt-in, `allowInsecure: true` in `hosts.json`.** A per-host flag (not a global setting) keeps one trusted-LAN agent from loosening every other host, and the refusal is in `stateFor`, the single point every request path passes, before the token is read: a hand-edited `http://` entry without the flag fails with the message and sends nothing. Add, edit and the draft test refuse with a 400 instead. The flag is stored only for an `http://` address (an edit to https drops it), and only the boolean `true` counts. `publicHost` reports `insecure`, `allowInsecure` and `transportError` so Settings can show why a host is refused and mark the ones that are not; the overview rows carry `insecure` for the Hosts tab.
 
 **`AGENT_PORT` serves the agent API on its own plain-HTTP listener.** The proxy or firewall then exposes one port and the UI and login stay internal. With it set the agent API is not mounted on `PORT` at all (a 404 naming `AGENT_PORT`), and the second listener serves only `/api/agent/v1` and `/healthz`; `/healthz` stays on `PORT` too because the image's HEALTHCHECK probes it. `AGENT_BIND` defaults to the main listener's (all interfaces), and `127.0.0.1` fits a proxy on the same machine. A bad value throws at start, so a typo never leaves the agent on the UI port. The second listener has the same timeouts and `clientError` handling and closes in the same graceful shutdown. The listener has no TLS: the proxy provides it. Behind a proxy the agent needs `TRUST_PROXY=true`, because the bad-token limiter keys on `req.ip` and would otherwise see only the proxy, letting any outsider's bad tokens lock out the central.
+
+## Agent-only mode
+
+**`AGENT_ONLY=true` leaves the process serving `/healthz`, the agent API and (with `METRICS_TOKEN`) `/metrics`, and nothing else.** A headless agent has no browser, so the login page, the session store, the cookie, the static assets and the UI's `/api` are attack surface with no user. `index.js` does not mount them at all, so a request for any of them falls through to a JSON 404, and a stolen `AUTH_*` is not a thing there because none is configured. `AUTH_*` and `SESSION_SECRET` become optional and the "insecure default session secret" warning is skipped. It requires `AGENT_ENABLED=true` and throws at load without it (`parseAgentOnly`): implying it would hide a typo behind a process that serves nothing. It combines with `AGENT_PORT`, in which case `PORT` answers only `/healthz` and `/metrics`.
+
+**The background jobs keep running.** The agent API serves from the collector snapshot, so the collector, event watcher and retention must run, and the agent's own alert rules run with them. Open question 5 of the plan was answered "both alert": the agent keeps its own rules and webhooks alongside the central's, so a problem on an agent host is reported by both sides. With no UI nobody writes the settings table, so the agent's alert settings come from the `.env` defaults alone (the usual `.env` default < DB value order, with an empty DB). Leaving `ALERT_WEBHOOK_URL` unset gives a central-only setup; the agent still records its alerts in its own database, but sends nothing.
+
+**Why the health check still works.** `/healthz` is mounted before the UI block and on the agent listener too, and the image's HEALTHCHECK probes `PORT`, which always answers it, so no Dockerfile change is needed.
 
 ## Logger and secret redaction
 

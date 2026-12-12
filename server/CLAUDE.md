@@ -42,6 +42,7 @@ Rules for changing `server/**`. Each rule below is a must-keep, and most are tes
 - A stored agent token is only ever sent to the address it was saved for: a changed address (edit or draft test) needs the token typed again.
 - `agentClient` returns what `docker.js` returns, never follows a redirect, and bounds every call in time, size and per-host concurrency ([why](../docs/architecture/server.md#agent-hosts-on-the-central)). An agent host has no `dockerHost`: never read that as "local" (use `hosts.isAgentHost`).
 - A log stream's docker child is killed on client disconnect, on docker exit and on shutdown, and a stream is never ended by silence alone (the agent heartbeats; see [why](../docs/architecture/server.md#agent-api)).
+- `AGENT_ONLY` never mounts session, login, static or UI `/api` routes (everything in the `!AGENT_ONLY` blocks of `index.js`), and refuses to start without `AGENT_ENABLED` ([why](../docs/architecture/server.md#agent-only-mode)).
 - `/metrics` returns 404 when `METRICS_TOKEN` is unset, and compares tokens with `timingSafeEqual`.
 
 ## Database (`db.js`)

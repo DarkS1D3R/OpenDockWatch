@@ -21,6 +21,7 @@ A small self-hosted Docker dashboard. See containers grouped by Compose project,
 - **Resources** — read-only inventory of images, volumes and networks with sizes and "unused" flags.
 - **Alerts** — crashes, OOM kills, crash loops, unhealthy, unreachable hosts and CPU/memory/disk thresholds, sent to Discord, Slack, ntfy, Gotify or any JSON webhook.
 - **Podman** — supported through its Docker-compatible API.
+- **Agent hosts** — monitor and control a remote host through another OpenDockWatch (optionally headless) over HTTP(S) with an API token, no SSH needed: [docs/hosts.md](docs/hosts.md#opendockwatch-agent-hosts).
 - **Two roles** — admin, plus an optional read-only viewer login.
 
 Full detail: [docs/features.md](docs/features.md). Running your own start/stop scripts per compose project: [docs/compose-scripts.md](docs/compose-scripts.md).
@@ -124,7 +125,7 @@ Add hosts in Settings → Hosts or in `config/hosts.json`. A remote host needs k
 
 SSH access to a Docker socket is root-equivalent on that host, so treat the key accordingly. Behind a TLS-terminating reverse proxy, set `TRUST_PROXY=true`.
 
-SSH setup, Podman, and the reverse-proxy details: [docs/hosts.md](docs/hosts.md).
+SSH setup, Podman, agent hosts (a remote OpenDockWatch reached with an API token instead of SSH) and the reverse-proxy details: [docs/hosts.md](docs/hosts.md).
 
 ## Alerts
 
