@@ -2324,7 +2324,8 @@ table.containers td:nth-child(7) {
   height: 400px;
   overflow-y: auto;
   font-family: 'Cascadia Code', Consolas, monospace;
-  font-size: 12px;
+  /* Settings -> Appearance -> Text size (lib/logFontSize.js); values come from the type scale. */
+  font-size: var(--log-font-size, 12px);
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-all;
@@ -3299,6 +3300,15 @@ table.hosts-table tr:last-child td {
 .log-theme-preset-btn.active {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent);
+}
+.log-font-size {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.log-font-size .app-theme-options {
+  margin-bottom: 0;
 }
 .log-theme-custom {
   display: flex;

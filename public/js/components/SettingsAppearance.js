@@ -8,6 +8,7 @@ import {
   hasCustomLogTheme,
   clearLogTheme,
 } from '../lib/logTheme.js';
+import { LOG_FONT_SIZES, loadLogFontSize, saveLogFontSize, applyLogFontSize } from '../lib/logFontSize.js';
 
 // Settings panel's Appearance tab: the app's dark/light theme (lib/appTheme.js) and the log
 // viewer's background/text colors, which follow it (Default on dark, Paper on light) until chosen. Applied immediately on
@@ -25,6 +26,8 @@ export default {
       presets: LOG_THEME_PRESETS,
       theme: { ...DEFAULT_LOG_THEME },
       logFollowsApp: true,
+      fontSizes: LOG_FONT_SIZES,
+      fontSize: loadLogFontSize(),
     };
   },
   mounted() {
@@ -49,6 +52,9 @@ export default {
       this.theme = saveLogTheme(this.theme);
       this.logFollowsApp = false;
       applyLogTheme(this.theme);
+    },
+    setFontSize(size) {
+      this.fontSize = applyLogFontSize(saveLogFontSize(size));
     },
     reset() {
       clearLogTheme();
@@ -98,6 +104,19 @@ export default {
           Text
           <input type="color" v-model="theme.text" @change="persist" />
         </label>
+      </div>
+      <div class="log-font-size">
+        <span class="muted small" id="log-font-size-label">Text size</span>
+        <div class="app-theme-options" role="group" aria-labelledby="log-font-size-label">
+          <button
+            v-for="s in fontSizes"
+            :key="s"
+            type="button"
+            class="app-theme-btn"
+            :class="{ active: fontSize === s }" :aria-pressed="String(fontSize === s)"
+            @click="setFontSize(s)"
+          >{{ s }}px</button>
+        </div>
       </div>
       <pre class="log-view log-theme-preview" :style="{ background: theme.bg, color: theme.text }"><div class="log-line">2026-09-28T12:00:00Z app started, listening on :3000</div><div class="log-line">2026-09-28T12:00:01Z GET /healthz 200 2ms</div><div class="log-line">2026-09-28T12:00:04Z GET /healthz 200 1ms</div><div class="log-line">2026-09-28T12:00:07Z WARN slow query: 812ms</div></pre>
       <div class="modal-actions">

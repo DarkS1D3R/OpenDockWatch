@@ -18,6 +18,7 @@ import { clearAllOpenPanes } from './lib/logsPersistence.js';
 import { seedMetricsHistory } from './lib/metricsBackfill.js';
 import { VIEW_GROUPS, STATE_FILTER_VIEWS, groupOf, viewForGroup } from './lib/viewGroups.js';
 import { loadLogTheme, applyLogTheme } from './lib/logTheme.js';
+import { loadLogFontSize, applyLogFontSize } from './lib/logFontSize.js';
 import { loadAppTheme, applyAppTheme, watchSystemScheme, APP_THEME_CHANGE_EVENT } from './lib/appTheme.js';
 import {
   apiGetHosts,
@@ -252,6 +253,7 @@ const app = createApp({
     // The log colours follow the app theme until chosen explicitly, so they re-apply on a switch.
     const scheme = applyAppTheme(loadAppTheme());
     applyLogTheme(loadLogTheme(scheme));
+    applyLogFontSize(loadLogFontSize());
     this.onAppThemeChange = (e) => applyLogTheme(loadLogTheme(e.detail.scheme));
     document.addEventListener(APP_THEME_CHANGE_EVENT, this.onAppThemeChange);
     this.unwatchSystemScheme = watchSystemScheme(() => loadAppTheme());
