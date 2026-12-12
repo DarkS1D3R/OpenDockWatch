@@ -4,6 +4,8 @@ An OpenDockWatch instance with `AGENT_ENABLED=true` serves a small read API unde
 
 Every endpoint is the remote form of one function the server already uses to talk to a daemon. **Each one returns the same shape as the function of that name in `server/docker.js`**, so a client can hand the result to code written for a local host without translating it. Names, types and nesting are unchanged. Where an endpoint differs, this page says so.
 
+A central OpenDockWatch consumes this API through `server/agentClient.js`: add the agent in Settings > Hosts as an OpenDockWatch agent (address, port, HTTPS, token) and give the central a `SECRETS_KEY` ([how](../.env.example)). The client refuses any `apiVersion` other than 1, sends one `/events` request per host and resumes it with `since`, and asks again while `/inventory/df` or `/networks` answer `202`. Logs and actions are not used yet.
+
 ## Authentication
 
 `Authorization: Bearer odw_...` on every request. Create tokens in Settings > API tokens, or with `npm run create-token -- --name central --scope read`. Scopes are cumulative: `read` < `logs` < `admin`. A missing, malformed, unknown or revoked token is a `401`; a token whose scope is too low is a `403`. Ten failed (401) attempts from one address in 15 minutes block that address with `429`. The session cookie is never read.

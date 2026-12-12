@@ -218,6 +218,11 @@ async function getHostInfo(host) {
   return info;
 }
 
+// For agentClient, whose host info arrives over HTTP: fills the same cache getHostInfo does.
+function rememberHostInfo(hostId, info) {
+  hostInfoCache.set(hostId, { ts: Date.now(), info });
+}
+
 // The engine a host last reported, stale or not - it only changes if someone swaps the daemon.
 function hostEngine(hostId) {
   return hostInfoCache.get(hostId)?.info.engine || null;
@@ -546,6 +551,11 @@ async function getContainerStatus(host, id) {
   } catch {
     return null;
   }
+}
+
+// For agentClient: the hints the agent already worked out (shortId -> slug), replacing the host's set.
+function setIconHints(hostId, hints) {
+  iconHintsCache.set(hostId, { signature: 'agent', hints });
 }
 
 function iconHintFor(hostId, containerId) {
@@ -1508,6 +1518,9 @@ module.exports = {
   getTopology,
   getTopologyMeta,
   refreshIconHints,
+  setIconHints,
+  rememberHostInfo,
+  manualEdges,
   iconOverrideFromLabel,
   urlFromLabel,
   iconHintFor,

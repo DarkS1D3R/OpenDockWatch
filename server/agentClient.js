@@ -1,0 +1,632 @@
+const http = require('http');
+const https = require('https');
+const { EventEmitter } = require('events');
+const { PassThrough } = require('stream');
+const docker = require('./docker');
+const hosts = require('./hosts');
+const secrets = require('./secrets');
+const logger = require('./logger');
+
+// The agent half of hostDriver: every function returns what docker.js returns for the same name.
+// Design and the choices below: docs/architecture/server.md#agent-hosts-on-the-central.
+const API_PREFIX = '/api/agent/v1';
+const SUPPORTED_API_VERSION = 1;
+const CONTAINER_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
+const IMAGE_ID_RE = /^(sha256:)?[0-9a-f]{12,64}$/;
+const IDS_PER_REQUEST = 500;
+const RATE_FIELDS = ['netRxRate', 'netTxRate', 'blockReadRate', 'blockWriteRate'];
+
+// Mutable so a test can shrink them; nothing else writes it.
+const limits = {
+  requestTimeoutMs: 10_000,
+  slowRequestTimeoutMs: 60_000,
+  maxConcurrent: 6,
+  maxQueueWaitMs: 15_000,
+  metaTtlMs: 5 * 60_000,
+  eventIdleMs: 90_000,
+  pendingPollMs: 2_000,
+  pendingMaxMs: 5 * 60_000,
+  maxBodyBytes: 32 * 1024 * 1024,
+};
+
+const states = new Map(); // hostId -> per-host connection state
+
+function agentError(message, extra = {}) {
+  return Object.assign(new Error(message), extra);
+}
+
+function stateFor(host) {
+  const parsed = hosts.parseAgentUrl(host.agentUrl);
+  if (parsed.error) throw agentError(`host "${host.id}": ${parsed.error}`, { code: 'EAGENTURL' });
+  let state = states.get(host.id);
+  if (state && state.base !== parsed.url) {
+    state.agent.destroy();
+    state = null;
+  }
+  if (!state) {
+    const url = new URL(parsed.url);
+    const Agent = url.protocol === 'https:' ? https.Agent : http.Agent;
+    state = {
+      id: host.id,
+      base: parsed.url,
+      url,
+      transport: url.protocol === 'https:' ? https : http,
+      agent: new Agent({ keepAlive: true, maxSockets: limits.maxConcurrent + 2 }),
+      active: 0,
+      queue: [],
+      meta: null,
+      metaPromise: null,
+      lastError: null,
+      lastEventTs: 0,
+    };
+    states.set(host.id, state);
+  }
+  return state;
+}
+
+function acquire(state) {
+  if (state.active < limits.maxConcurrent) {
+    state.active += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const waiter = {
+      resolve,
+      reject,
+      timer: setTimeout(() => {
+        state.queue.splice(state.queue.indexOf(waiter), 1);
+        reject(agentError(`agent at ${state.url.host} is busy: ${limits.maxConcurrent} requests already in flight`, { timedOut: true }));
+      }, limits.maxQueueWaitMs),
+    };
+    state.queue.push(waiter);
+  });
+}
+
+function release(state) {
+  const next = state.queue.shift();
+  if (next) {
+    clearTimeout(next.timer);
+    next.resolve();
+  } else {
+    state.active = Math.max(0, state.active - 1);
+  }
+}
+
+const NETWORK_TEXT = {
+  ECONNREFUSED: 'connection refused',
+  ENOTFOUND: 'host name not found',
+  EHOSTUNREACH: 'host unreachable',
+  ENETUNREACH: 'network unreachable',
+  ECONNRESET: 'connection reset',
+  ETIMEDOUT: 'connection timed out',
+  EPROTO: 'TLS handshake failed',
+};
+
+function networkError(state, err) {
+  const code = err.code || '';
+  const text = NETWORK_TEXT[code] || (code.startsWith('ERR_TLS') || code.includes('CERT') ? `TLS error (${err.message})` : err.message);
+  return agentError(`agent at ${state.url.host}: ${text}${NETWORK_TEXT[code] ? ` (${code})` : ''}`, { code, transport: true });
+}
+
+function statusError(state, pathname, status, body) {
+  const detail = body && typeof body.error === 'string' ? body.error : null;
+  const where = `agent at ${state.url.host}`;
+  if (status === 401)
+    return agentError(`${where} rejected the token (401): it is invalid, revoked or belongs to another agent`, { status, code: 'E401' });
+  if (status === 403) return agentError(`${where} refused ${pathname} (403): the token's scope is too low`, { status });
+  if (status === 404 && pathname === '/info') {
+    return agentError(`${where} has no agent API (404): set AGENT_ENABLED=true there, and check the port and any proxy path`, { status });
+  }
+  if (status === 429) return agentError(`${where} is rate limiting this central (429)${detail ? `: ${detail}` : ''}`, { status });
+  return agentError(`${where} answered ${status}${detail ? `: ${detail}` : ''}`, { status, stderr: detail || undefined });
+}
+
+// One GET, bounded in time and size. Never follows a redirect: a 3xx is an error, so the token cannot
+// be sent anywhere the admin did not enter. Resolves { status, body }; rejects on transport failure.
+function rawGet(state, token, pathname, query, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const search = query ? `?${new URLSearchParams(query)}` : '';
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    const req = state.transport.request(
+      {
+        hostname: state.url.hostname.replace(/^\[|\]$/g, ''),
+        port: state.url.port,
+        path: `${API_PREFIX}${pathname}${search}`,
+        method: 'GET',
+        agent: state.agent,
+        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', 'User-Agent': 'OpenDockWatch-central' },
+      },
+      (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400) {
+          res.resume();
+          return finish(
+            reject,
+            agentError(`agent at ${state.url.host} answered a redirect (${res.statusCode}); redirects are never followed`)
+          );
+        }
+        const chunks = [];
+        let size = 0;
+        res.on('data', (chunk) => {
+          size += chunk.length;
+          if (size > limits.maxBodyBytes) {
+            finish(reject, agentError(`agent at ${state.url.host} sent more than ${limits.maxBodyBytes} bytes`));
+            req.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let body = null;
+          try {
+            body = text ? JSON.parse(text) : null;
+          } catch {
+            if (res.statusCode < 300) return finish(reject, agentError(`agent at ${state.url.host} sent a reply that is not JSON`));
+          }
+          finish(resolve, { status: res.statusCode, body });
+        });
+        res.on('error', (err) => finish(reject, networkError(state, err)));
+      }
+    );
+    const timer = setTimeout(() => {
+      finish(
+        reject,
+        agentError(`agent at ${state.url.host} did not answer ${pathname} within ${timeoutMs}ms`, { timedOut: true, transport: true })
+      );
+      req.destroy();
+    }, timeoutMs);
+    req.on('error', (err) => finish(reject, networkError(state, err)));
+    req.end();
+  });
+}
+
+// What reachability bookkeeping sees. Only "could not talk to the agent" counts as a failure; a 4xx
+// from a live agent about one container does not, and the collector decides the rest from its poll.
+function track(host, err) {
+  if (!err) return docker.noteHostReachable(host.id);
+  if (err.transport || err.status === 401 || err.code === 'EAGENTVERSION') docker.noteHostFailure(host.id, err);
+  return undefined;
+}
+
+async function send(host, state, token, pathname, { query, timeoutMs = limits.requestTimeoutMs } = {}) {
+  await acquire(state);
+  let res;
+  try {
+    res = await rawGet(state, token, pathname, query, timeoutMs);
+  } catch (err) {
+    state.meta = null;
+    state.lastError = err.message;
+    track(host, err);
+    throw err;
+  } finally {
+    release(state);
+  }
+  if (res.status >= 300) {
+    const err = statusError(state, pathname, res.status, res.body);
+    if (res.status === 401) state.meta = null;
+    state.lastError = err.message;
+    track(host, err);
+    throw err;
+  }
+  return res;
+}
+
+// /info then /token once per metaTtlMs: the version check and the scope the UI caps itself by.
+// Shared by concurrent callers, and cleared by any failure so an upgraded agent is re-checked.
+function ensureCompatible(host, state, token) {
+  if (state.meta && Date.now() - state.meta.checkedAt < limits.metaTtlMs) return Promise.resolve(state.meta);
+  if (!state.metaPromise) {
+    const current = (async () => {
+      const info = (await send(host, state, token, '/info')).body || {};
+      if (info.apiVersion !== SUPPORTED_API_VERSION) {
+        const err = agentError(
+          `agent at ${state.url.host} speaks API version ${info.apiVersion} but this OpenDockWatch speaks version ${SUPPORTED_API_VERSION}; upgrade the older side`,
+          { code: 'EAGENTVERSION' }
+        );
+        state.lastError = err.message;
+        track(host, err);
+        throw err;
+      }
+      const tokenInfo = (await send(host, state, token, '/token')).body || {};
+      state.meta = {
+        agentVersion: info.agentVersion || null,
+        apiVersion: info.apiVersion,
+        capabilities: Array.isArray(info.capabilities) ? info.capabilities : [],
+        engine: info.engine || null,
+        scope: tokenInfo.scope || null,
+        tokenName: tokenInfo.name || null,
+        checkedAt: Date.now(),
+      };
+      state.lastError = null;
+      return state.meta;
+    })();
+    state.metaPromise = current;
+    const clear = () => {
+      if (state.metaPromise === current) state.metaPromise = null;
+    };
+    current.then(clear, clear);
+  }
+  return state.metaPromise;
+}
+
+async function get(host, pathname, options = {}) {
+  const state = stateFor(host);
+  const token = secrets.getToken(host.id);
+  await ensureCompatible(host, state, token);
+  const res = await send(host, state, token, pathname, options);
+  track(host, null);
+  return res;
+}
+
+// The cached agent facts for the Hosts list and overview: null before the first contact.
+function getMeta(hostId) {
+  const state = states.get(hostId);
+  if (!state) return null;
+  return { ...(state.meta || {}), error: state.lastError };
+}
+
+// getMeta in the names the browser gets: agent version, API version, the token's scope and the last error.
+function getFacts(hostId) {
+  const meta = getMeta(hostId) || {};
+  return {
+    version: meta.agentVersion || null,
+    apiVersion: meta.apiVersion || null,
+    scope: meta.scope || null,
+    engine: meta.engine || null,
+    error: meta.error || null,
+  };
+}
+
+function forgetHost(hostId) {
+  const state = states.get(hostId);
+  if (!state) return;
+  states.delete(hostId);
+  for (const waiter of state.queue.splice(0)) {
+    clearTimeout(waiter.timer);
+    waiter.reject(agentError(`host "${hostId}" was removed or changed while this request waited`));
+  }
+  state.agent.destroy();
+}
+
+function cidPath(id, suffix) {
+  if (typeof id !== 'string' || !CONTAINER_ID_RE.test(id)) throw agentError(`invalid container id "${String(id).slice(0, 40)}"`);
+  return `/containers/${encodeURIComponent(id)}/${suffix}`;
+}
+
+// Keeps asking while the agent answers 202 (still measuring), as inventory.js's background refresh expects a promise.
+async function getWhenReady(host, pathname) {
+  const deadline = Date.now() + limits.pendingMaxMs;
+  for (;;) {
+    const res = await get(host, pathname, { timeoutMs: limits.slowRequestTimeoutMs });
+    if (res.status !== 202) return res.body;
+    if (Date.now() >= deadline) throw agentError(`agent at ${host.agentUrl} is still measuring ${pathname} after ${limits.pendingMaxMs}ms`);
+    await new Promise((resolve) => setTimeout(resolve, limits.pendingPollMs));
+  }
+}
+
+async function listContainers(host) {
+  const rows = (await get(host, '/containers')).body;
+  const hints = new Map();
+  const out = rows.map(({ iconHint, ...row }) => {
+    if (iconHint) hints.set(String(row.id).slice(0, 12), iconHint);
+    return row;
+  });
+  docker.setIconHints(host.id, hints);
+  return out;
+}
+
+async function getStats(host) {
+  const stats = (await get(host, '/stats')).body;
+  const out = {};
+  for (const [id, sample] of Object.entries(stats)) {
+    const copy = { ...sample };
+    for (const field of RATE_FIELDS) delete copy[field];
+    out[id] = copy;
+  }
+  return out;
+}
+
+// The stats stream has no remote form: this inert child never prints, so statsWatcher holds no samples
+// and the collector falls back to getStats every poll.
+function inertChild() {
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.kill = () => {
+    setImmediate(() => child.emit('close', null));
+  };
+  return child;
+}
+
+async function getHostInfo(host) {
+  const info = (await get(host, '/host-info')).body;
+  docker.rememberHostInfo(host.id, info);
+  return info;
+}
+
+async function checkHost(host) {
+  try {
+    const { reachable } = (await get(host, '/check')).body;
+    if (!reachable) {
+      docker.noteHostFailure(host.id, agentError(`agent at ${host.agentUrl} is reachable but its Docker daemon is not`));
+      return false;
+    }
+    return true;
+  } catch (err) {
+    docker.noteHostFailure(host.id, err);
+    return false;
+  }
+}
+
+// Throws the real reason (token, scope, version, network) for Settings > Hosts. Resolves the agent facts.
+async function testHostConnection(host) {
+  const state = stateFor(host);
+  const token = secrets.getToken(host.id);
+  state.meta = null;
+  const meta = await ensureCompatible(host, state, token);
+  const { reachable } = (await send(host, state, token, '/check')).body;
+  if (!reachable) throw agentError(`agent at ${state.url.host} answered, but its Docker daemon is not reachable`);
+  track(host, null);
+  return meta;
+}
+
+async function getContainerStatus(host, id) {
+  try {
+    return (await get(host, cidPath(id, 'status'))).body;
+  } catch {
+    return null;
+  }
+}
+
+async function getRestartPolicy(host, id) {
+  try {
+    return (await get(host, cidPath(id, 'restart-policy'))).body;
+  } catch {
+    return null;
+  }
+}
+
+async function getContainerInspect(host, id) {
+  return (await get(host, cidPath(id, 'inspect'))).body;
+}
+
+async function getContainerTop(host, id) {
+  return (await get(host, cidPath(id, 'top'))).body;
+}
+
+async function getDiskUsage(host) {
+  const { rows, error } = (await get(host, '/disk-usage', { timeoutMs: limits.slowRequestTimeoutMs })).body;
+  if (error && !rows.length) throw agentError(error);
+  return rows;
+}
+
+async function getDiskUsageImages(host) {
+  return (await get(host, '/disk-usage/images', { timeoutMs: limits.slowRequestTimeoutMs })).body;
+}
+
+const getInventoryDf = (host) => getWhenReady(host, '/inventory/df');
+const getNetworks = (host) => getWhenReady(host, '/networks');
+
+async function getTopologyMeta(host) {
+  return (await get(host, '/topology-meta')).body;
+}
+
+// The agent's edges minus its own manual ones: this central's host.edges are the ones that apply.
+async function getTopology(host) {
+  const { nodes, edges } = (await get(host, '/topology')).body;
+  return { nodes, edges: [...edges.filter((e) => e.kind !== 'manual'), ...docker.manualEdges(nodes, host.edges)] };
+}
+
+async function idMap(host, pathname, ids, idRe) {
+  const out = new Map();
+  for (let i = 0; i < ids.length; i += IDS_PER_REQUEST) {
+    const chunk = ids.slice(i, i + IDS_PER_REQUEST);
+    if (!chunk.every((id) => typeof id === 'string' && idRe.test(id))) throw agentError('invalid id in request');
+    const body = (await get(host, pathname, { query: { ids: chunk.join(',') } })).body;
+    for (const [key, value] of Object.entries(body)) out.set(key, value);
+  }
+  return out;
+}
+
+const getContainerImages = (host, ids) => idMap(host, '/images', ids, CONTAINER_ID_RE);
+const getImageRepoDigests = (host, ids) => idMap(host, '/repo-digests', ids, IMAGE_ID_RE);
+
+// Podman health and icon hints are the agent's own work, shipped in its rows and events.
+async function refreshIconHints() {}
+async function refreshPodmanHealth() {}
+
+function unsupported(what) {
+  return agentError(`${what} is not supported on agent hosts yet`, { unsupported: true });
+}
+
+async function containerAction() {
+  throw unsupported('Container actions');
+}
+async function getLogsBefore() {
+  throw unsupported('Log history');
+}
+async function getLogsAfter() {
+  throw unsupported('Log history');
+}
+async function searchLogs() {
+  throw unsupported('Log search');
+}
+
+// A child that fails on the next tick, the way a docker child that could not start does: both log
+// routes already turn its 'error' into a message for the user and then close.
+function failedChild(err) {
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.kill = () => {};
+  setImmediate(() => {
+    child.emit('error', err);
+    child.emit('close', 1);
+  });
+  return child;
+}
+
+function streamLogs() {
+  return failedChild(unsupported('Live logs'));
+}
+function downloadLogs() {
+  return failedChild(unsupported('Log download'));
+}
+
+// Drops events the agent resends at the `since` boundary. Keyed on the whole line (docker's timeNano
+// makes it unique) and pruned once older than the window; blank heartbeat lines never pass.
+function createEventDeduper(windowMs = 10_000) {
+  const seen = new Map(); // line -> event ms
+  const state = { lastTs: 0 };
+  state.accept = (line) => {
+    if (!line.trim()) return false;
+    if (seen.has(line)) return false;
+    let ts = 0;
+    try {
+      const raw = JSON.parse(line);
+      ts = raw.timeNano ? Math.floor(Number(raw.timeNano) / 1e6) : raw.time ? raw.time * 1000 : 0;
+    } catch {
+      /* not JSON: still passed through, the parser skips it */
+    }
+    seen.set(line, ts || state.lastTs);
+    if (ts > state.lastTs) state.lastTs = ts;
+    for (const [key, at] of seen) if (at < state.lastTs - windowMs) seen.delete(key);
+    return true;
+  };
+  return state;
+}
+
+// One /events NDJSON connection as a child-like object for eventWatcher: stdout 'data' lines, 'spawn' once
+// connected, 'error' then 'close' when it ends. A reconnect resumes from the last event seen.
+function streamEvents(host, { since } = {}) {
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  let req = null;
+  let closed = false;
+  let idleTimer = null;
+  const end = (err) => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(idleTimer);
+    if (err) child.emit('error', err);
+    child.emit('close', err ? 1 : 0);
+  };
+  child.kill = () => {
+    if (req) req.destroy();
+    end();
+  };
+
+  (async () => {
+    try {
+      const state = stateFor(host);
+      const token = secrets.getToken(host.id);
+      await ensureCompatible(host, state, token);
+      if (closed) return;
+      const deduper = state.eventDeduper || (state.eventDeduper = createEventDeduper());
+      const resume = since || (state.lastEventTs ? state.lastEventTs : null);
+      const query = resume ? `?since=${Math.floor(resume)}` : '';
+      const armIdle = () => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(
+          () => req && req.destroy(agentError(`agent at ${state.url.host} sent nothing for ${limits.eventIdleMs}ms`, { transport: true })),
+          limits.eventIdleMs
+        );
+      };
+      req = state.transport.request(
+        {
+          hostname: state.url.hostname.replace(/^\[|\]$/g, ''),
+          port: state.url.port,
+          path: `${API_PREFIX}/events${query}`,
+          method: 'GET',
+          agent: false,
+          headers: { Authorization: `Bearer ${token}`, Accept: 'application/x-ndjson', 'User-Agent': 'OpenDockWatch-central' },
+        },
+        (res) => {
+          if (res.statusCode !== 200) {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => {
+              let body = null;
+              try {
+                body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+              } catch {
+                /* keep null */
+              }
+              end(statusError(state, '/events', res.statusCode, body));
+            });
+            return;
+          }
+          child.emit('spawn');
+          armIdle();
+          let buffer = '';
+          res.on('data', (chunk) => {
+            armIdle();
+            try {
+              buffer += chunk.toString('utf8');
+              const parts = buffer.split('\n');
+              buffer = parts.pop();
+              for (const line of parts) {
+                if (!deduper.accept(line)) continue;
+                state.lastEventTs = deduper.lastTs;
+                child.stdout.emit('data', Buffer.from(line + '\n'));
+              }
+            } catch (err) {
+              logger.error('agent.events.parse_failed', { host: host.id, error: err.message });
+            }
+          });
+          res.on('end', () => end());
+          res.on('error', (err) => end(networkError(state, err)));
+        }
+      );
+      // No keep-alive agent: a long-lived stream would hold one of the pool's sockets.
+      req.on('error', (err) => end(err.transport ? err : networkError(state, err)));
+      req.end();
+    } catch (err) {
+      end(err);
+    }
+  })();
+  return child;
+}
+
+module.exports = {
+  limits,
+  SUPPORTED_API_VERSION,
+  getMeta,
+  getFacts,
+  forgetHost,
+  createEventDeduper,
+  listContainers,
+  getStats,
+  streamStats: inertChild,
+  getHostInfo,
+  checkHost,
+  testHostConnection,
+  streamEvents,
+  containerAction,
+  getContainerStatus,
+  getRestartPolicy,
+  getContainerInspect,
+  getContainerTop,
+  streamLogs,
+  downloadLogs,
+  getLogsBefore,
+  getLogsAfter,
+  searchLogs,
+  getDiskUsage,
+  getDiskUsageImages,
+  getInventoryDf,
+  getNetworks,
+  getTopologyMeta,
+  getTopology,
+  getContainerImages,
+  getImageRepoDigests,
+  refreshIconHints,
+  refreshPodmanHealth,
+};

@@ -34,6 +34,10 @@ Recommended setup for a remote host:
 
 **Trust model:** SSH access to a host's Docker socket is root-equivalent on that host — anyone who can run arbitrary containers there can mount the host filesystem. Treat the dedicated key/user above with the same care as root SSH access, not as a limited-scope credential. For a genuinely least-privilege setup, look at [rootless Docker](https://docs.docker.com/engine/security/rootless/) on the remote host instead.
 
+## OpenDockWatch agent hosts
+
+A host can also be another OpenDockWatch instance with `AGENT_ENABLED=true`, reached over HTTP(S) with an API token instead of SSH ([agent API](agent-api.md)). In Settings > Hosts the central stores the address, port and token; the token is kept in `config/secrets.json`, encrypted under `SECRETS_KEY` from `.env` (generate one as `.env.example` shows), and is never shown again. Without `SECRETS_KEY`, or with a different one than the token was saved under, agent hosts report an error and are not monitored; other hosts are unaffected. Monitoring works; logs and container actions on agent hosts are not available yet. Test connection shows the real reason a host cannot be reached (rejected token, refused connection, timeout, incompatible API version).
+
 ## Podman hosts
 
 Podman works through its Docker-compatible API, so the same `docker` CLI inside the container talks to it. A Podman host is labelled **Podman** on the Hosts tab and its version reads "Podman 5.8.7" on the host card. Two ways to add one:

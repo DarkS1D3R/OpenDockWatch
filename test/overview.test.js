@@ -70,6 +70,8 @@ test('hostOverview', async (t) => {
       id: 'local',
       name: 'shop-01',
       remote: false,
+      type: 'docker',
+      agent: null,
       engine: null,
       polled: true,
       reachable: true,
@@ -83,6 +85,14 @@ test('hostOverview', async (t) => {
       spark: null,
       status: 'ok',
     });
+  });
+
+  await t.test('an agent host reports its type, version and token scope', () => {
+    const agent = { version: '2.9.6', apiVersion: 1, scope: 'read', engine: 'docker', error: null };
+    const row = hostOverview({ host: { id: 'edge-01', type: 'agent' }, snapshot: snapshot(), agentFacts: agent });
+    assert.equal(row.type, 'agent');
+    assert.deepEqual(row.agent, agent);
+    assert.equal(row.remote, false, 'the SSH badge is for ssh:// hosts only');
   });
 
   await t.test('the spark series rides along for a reachable host and is dropped for pending or down', () => {

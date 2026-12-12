@@ -8,7 +8,7 @@ const docker = require('./docker');
 const hostDriver = require('./hostDriver');
 const registry = require('./registry');
 const metricsCollector = require('./metricsCollector');
-const { loadHosts } = require('./hosts');
+const { loadHosts, isAgentHost } = require('./hosts');
 const { parseImageRef, refKey, digestsForRepo, isLoopbackRegistry } = require('./imageRef');
 const { mapLimit } = require('./composeGroup');
 
@@ -99,7 +99,7 @@ async function runCheck(host, { force }) {
   const repoDigests = await hostDriver.getImageRepoDigests(host, imageIds);
 
   const checks = new Map();
-  const sshHost = docker.isSshHost(host);
+  const sshHost = docker.isSshHost(host) || isAgentHost(host);
   for (const [containerId, { imageId, configImage }] of images) {
     checks.set(containerId, checkableImage(configImage, repoDigests.get(imageId), { sshHost }));
   }

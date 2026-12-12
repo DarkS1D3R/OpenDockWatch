@@ -1,6 +1,19 @@
 const express = require('express');
 const { requireAdmin } = require('../auth');
-const { loadHosts, saveHosts, isValidHostId, isValidDockerHostUrl, hasLocalHost } = require('../hosts');
+const {
+  loadHosts,
+  saveHosts,
+  isValidHostId,
+  isValidDockerHostUrl,
+  hasLocalHost,
+  isAgentHost,
+  parseAgentUrl,
+  isValidAgentFingerprint,
+  DEFAULT_AGENT_PORT,
+} = require('../hosts');
+const secrets = require('../secrets');
+const agentClient = require('../agentClient');
+const { parseBearer } = require('../apiTokens');
 const hostDriver = require('../hostDriver');
 const db = require('../db');
 const logger = require('../logger');
@@ -278,15 +291,62 @@ router.delete('/settings/thresholds', requireAdmin, (req, res) => {
   res.json(alerts.clearThresholdConfig());
 });
 
+const HOST_URL_ERROR = 'dockerHost must be an ssh:// URL, a unix:///path socket, or blank for the local socket';
+
+// The hosts list as the browser sees it: an agent host reports whether a token is stored (never the
+// token), why it cannot be read if so, and what the agent last told us (version, token scope).
+function publicHost(host) {
+  const { token, ...rest } = host; // a hand-edited hosts.json must not leak a stray field either
+  void token;
+  if (!isAgentHost(host)) return rest;
+  return { ...rest, tokenSet: secrets.hasToken(host.id), tokenError: secrets.tokenProblem(host.id), agent: agentClient.getFacts(host.id) };
+}
+
+function publicHosts(list) {
+  return list.map(publicHost);
+}
+
+// The agent address from either an agentUrl or address + port + https, as { agentUrl } or { error }.
+function agentUrlFromBody(body) {
+  if (body.agentUrl !== undefined && body.agentUrl !== '') {
+    const parsed = parseAgentUrl(body.agentUrl);
+    return parsed.error ? { error: parsed.error } : { agentUrl: parsed.url };
+  }
+  if (typeof body.address !== 'string' || !body.address.trim()) return { error: 'address is required' };
+  let address = body.address.trim();
+  if (/^[0-9a-fA-F:.]+$/.test(address) && address.includes(':')) address = `[${address}]`;
+  let port = body.port;
+  if (port === undefined || port === null || port === '') port = DEFAULT_AGENT_PORT;
+  if (!/^\d{1,5}$/.test(String(port))) return { error: 'port must be a whole number from 1 to 65535' };
+  const parsed = parseAgentUrl(`${body.https === true ? 'https' : 'http'}://${address}:${Number(port)}`);
+  return parsed.error ? { error: parsed.error } : { agentUrl: parsed.url };
+}
+
+function tokenError(token) {
+  return parseBearer(`Bearer ${token}`) ? null : 'token must be an OpenDockWatch API token (odw_ followed by 43 characters)';
+}
+
+function fingerprintError(value) {
+  return value === undefined || value === '' || isValidAgentFingerprint(value)
+    ? null
+    : 'tlsFingerprint must look like sha256: followed by 64 hex characters';
+}
+
 // Host management (add/edit/remove monitored Docker hosts, including SSH-based remote ones) -
 // writes to config/hosts.json via saveHosts() and immediately starts/stops the corresponding
 // metricsCollector polling and eventWatcher watching, so changes take effect without a restart.
 router.get('/settings/hosts', requireAdmin, (req, res) => {
-  res.json(loadHosts());
+  res.json(publicHosts(loadHosts()));
 });
 
+function startHost(host) {
+  metricsCollector.addHost(host);
+  eventWatcher.addHost(host);
+}
+
 router.post('/settings/hosts', requireAdmin, (req, res) => {
-  const { id, name, dockerHost } = req.body || {};
+  const body = req.body || {};
+  const { id, name, dockerHost } = body;
   if (!isValidHostId(id)) {
     return res.status(400).json({ error: 'id is required and may only contain letters, numbers, - and _' });
   }
@@ -294,8 +354,12 @@ router.post('/settings/hosts', requireAdmin, (req, res) => {
   if (hosts.some((h) => h.id === id)) {
     return res.status(400).json({ error: `a host with id "${id}" already exists` });
   }
+  if (body.type !== undefined && body.type !== 'docker' && body.type !== 'agent') {
+    return res.status(400).json({ error: 'type must be "docker" or "agent"' });
+  }
+  if (body.type === 'agent') return addAgentHost(req, res, hosts);
   if (!isValidDockerHostUrl(dockerHost)) {
-    return res.status(400).json({ error: 'dockerHost must be an ssh:// URL, a unix:///path socket, or blank for the local socket' });
+    return res.status(400).json({ error: HOST_URL_ERROR });
   }
   if (!dockerHost && hasLocalHost(hosts)) {
     return res.status(400).json({ error: 'a host already uses the local socket - only one local connection is allowed' });
@@ -303,24 +367,79 @@ router.post('/settings/hosts', requireAdmin, (req, res) => {
   const host = { id, name: name || undefined, dockerHost: dockerHost || null, edges: [] };
   const updated = [...hosts, host];
   saveHosts(updated);
-  metricsCollector.addHost(host);
-  eventWatcher.addHost(host);
+  startHost(host);
   logger.info('settings.hosts.add', { user: req.session.username, host: id, dockerHost: dockerHost || 'local' });
-  res.json(updated);
+  res.json(publicHosts(updated));
 });
+
+// The token is stored first: if SECRETS_KEY is missing the host is refused whole, never saved without a token.
+function addAgentHost(req, res, hosts) {
+  const body = req.body;
+  const address = agentUrlFromBody(body);
+  if (address.error) return res.status(400).json({ error: address.error });
+  const badToken = typeof body.token !== 'string' ? 'token is required' : tokenError(body.token);
+  if (badToken) return res.status(400).json({ error: badToken });
+  const badPrint = fingerprintError(body.tlsFingerprint);
+  if (badPrint) return res.status(400).json({ error: badPrint });
+  try {
+    secrets.setToken(body.id, body.token);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+  const host = { id: body.id, name: body.name || undefined, type: 'agent', agentUrl: address.agentUrl, edges: [] };
+  if (body.tlsFingerprint) host.tlsFingerprint = body.tlsFingerprint;
+  const updated = [...hosts, host];
+  try {
+    saveHosts(updated);
+  } catch (err) {
+    secrets.deleteToken(body.id);
+    return res.status(500).json({ error: err.message });
+  }
+  startHost(host);
+  logger.info('settings.hosts.add', { user: req.session.username, host: host.id, type: 'agent', agentUrl: host.agentUrl });
+  res.json(publicHosts(updated));
+}
 
 router.put('/settings/hosts/:id', requireAdmin, (req, res) => {
   const hosts = loadHosts();
   const idx = hosts.findIndex((h) => h.id === req.params.id);
   if (idx === -1) return res.status(404).json({ error: 'unknown host' });
-  const { name, dockerHost } = req.body || {};
-  if (!isValidDockerHostUrl(dockerHost)) {
-    return res.status(400).json({ error: 'dockerHost must be an ssh:// URL, a unix:///path socket, or blank for the local socket' });
+  const body = req.body || {};
+  const { name, dockerHost } = body;
+  const existing = hosts[idx];
+  const wasAgent = isAgentHost(existing);
+  if (body.type !== undefined && (body.type === 'agent') !== wasAgent) {
+    return res.status(400).json({ error: 'a host cannot change type; remove it and add it again' });
   }
-  if (!dockerHost && hasLocalHost(hosts, req.params.id)) {
-    return res.status(400).json({ error: 'a host already uses the local socket - only one local connection is allowed' });
+  let updatedHost;
+  if (wasAgent) {
+    // No address fields means keep the current one; a token is only ever replaced, never cleared.
+    const wantsAddress = body.agentUrl !== undefined || body.address !== undefined;
+    const address = wantsAddress ? agentUrlFromBody(body) : { agentUrl: existing.agentUrl };
+    if (address.error) return res.status(400).json({ error: address.error });
+    const hasToken = body.token !== undefined && body.token !== '';
+    const badToken = hasToken ? tokenError(typeof body.token === 'string' ? body.token : '') : null;
+    if (badToken) return res.status(400).json({ error: badToken });
+    const badPrint = fingerprintError(body.tlsFingerprint);
+    if (badPrint) return res.status(400).json({ error: badPrint });
+    if (hasToken) {
+      try {
+        secrets.setToken(existing.id, body.token);
+      } catch (err) {
+        return res.status(400).json({ error: err.message });
+      }
+    }
+    updatedHost = { ...existing, name: name || undefined, agentUrl: address.agentUrl };
+    if (body.tlsFingerprint !== undefined) updatedHost.tlsFingerprint = body.tlsFingerprint || undefined;
+  } else {
+    if (!isValidDockerHostUrl(dockerHost)) {
+      return res.status(400).json({ error: HOST_URL_ERROR });
+    }
+    if (!dockerHost && hasLocalHost(hosts, req.params.id)) {
+      return res.status(400).json({ error: 'a host already uses the local socket - only one local connection is allowed' });
+    }
+    updatedHost = { ...existing, name: name || undefined, dockerHost: dockerHost || null };
   }
-  const updatedHost = { ...hosts[idx], name: name || undefined, dockerHost: dockerHost || null };
   const updated = [...hosts];
   updated[idx] = updatedHost;
   saveHosts(updated);
@@ -330,10 +449,15 @@ router.put('/settings/hosts/:id', requireAdmin, (req, res) => {
   forgetDashboardCaches(updatedHost.id);
   imageUpdates.forgetHost(updatedHost.id);
   inventory.forgetHost(updatedHost.id);
-  metricsCollector.addHost(updatedHost);
-  eventWatcher.addHost(updatedHost);
-  logger.info('settings.hosts.update', { user: req.session.username, host: updatedHost.id, dockerHost: dockerHost || 'local' });
-  res.json(updated);
+  startHost(updatedHost);
+  logger.info('settings.hosts.update', {
+    user: req.session.username,
+    host: updatedHost.id,
+    ...(wasAgent
+      ? { type: 'agent', agentUrl: updatedHost.agentUrl, tokenReplaced: body.token !== undefined && body.token !== '' }
+      : { dockerHost: dockerHost || 'local' }),
+  });
+  res.json(publicHosts(updated));
 });
 
 router.delete('/settings/hosts/:id', requireAdmin, (req, res) => {
@@ -346,21 +470,25 @@ router.delete('/settings/hosts/:id', requireAdmin, (req, res) => {
   forgetDashboardCaches(req.params.id);
   imageUpdates.forgetHost(req.params.id);
   inventory.forgetHost(req.params.id);
+  try {
+    secrets.deleteToken(req.params.id);
+  } catch (err) {
+    logger.warn('settings.hosts.token_delete_failed', { host: req.params.id, error: err.message });
+  }
   // Once the host is gone its alerts can't be shown, acknowledged or cleared from the UI, and an
   // open one would keep counting and keep getting reminders. A soft clear, as from the Activity tab.
   const alertsCleared = db.clearAlerts(req.params.id);
   logger.info('settings.hosts.remove', { user: req.session.username, host: req.params.id, alertsCleared });
-  res.json(updated);
+  res.json(publicHosts(updated));
 });
 
-// Runs the same probe as the reachability poll, but surfaces the real docker/ssh stderr instead
-// of collapsing it to a boolean - "Host key verification failed" or "Permission denied
-// (publickey)" tells the user exactly what to fix, "unreachable" in the host card doesn't.
+// Same probe as the reachability poll, but with the real docker/ssh stderr instead of a boolean, so
+// the admin sees what to fix. An agent host also reports its version and the token's scope.
 router.post('/settings/hosts/:hostId/test', requireAdmin, requireHost, async (req, res) => {
   const host = req.odwHost;
   try {
     await hostDriver.testHostConnection(host);
-    res.json({ ok: true });
+    res.json(isAgentHost(host) ? { ok: true, agent: agentClient.getFacts(host.id) } : { ok: true });
   } catch (err) {
     dockerError(res, err);
   }

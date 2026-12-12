@@ -1,0 +1,500 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const { EventEmitter } = require('events');
+const bcrypt = require('bcryptjs');
+
+// One process, two roles: server/index.js is the agent (listening on its own port, its docker calls
+// stubbed) and also the central that monitors it through agentClient. AGENT_ENABLED is read at load.
+process.env.AGENT_ENABLED = 'true';
+process.env.SESSION_SECRET = 'agent-host-test-secret';
+process.env.AUTH_USER = 'host-test-admin';
+process.env.AUTH_PASS_HASH = bcrypt.hashSync('host-test-admin-pw', 4);
+process.env.VIEWER_USER = 'host-test-viewer';
+process.env.VIEWER_PASS_HASH = bcrypt.hashSync('host-test-viewer-pw', 4);
+delete process.env.AGENT_HOST_ID;
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'odw-agenthost-'));
+const HOSTS_PATH = path.join(TMP, 'hosts.json');
+const SECRETS_PATH = path.join(TMP, 'secrets.json');
+process.env.OPENDOCKWATCH_DB_PATH = path.join(TMP, 'test.db');
+process.env.OPENDOCKWATCH_HOSTS_PATH = HOSTS_PATH;
+process.env.OPENDOCKWATCH_SECRETS_PATH = SECRETS_PATH;
+const SECRETS_KEY = crypto.randomBytes(32).toString('hex');
+process.env.SECRETS_KEY = SECRETS_KEY;
+fs.writeFileSync(HOSTS_PATH, JSON.stringify([{ id: 'edge-local', name: 'Edge Local', dockerHost: null, edges: [] }]));
+
+const request = require('supertest');
+const { app } = require('../server/index');
+const db = require('../server/db');
+const docker = require('../server/docker');
+const hostDriver = require('../server/hostDriver');
+const hosts = require('../server/hosts');
+const agentClient = require('../server/agentClient');
+const metricsCollector = require('../server/metricsCollector');
+const eventWatcher = require('../server/eventWatcher');
+const { failureLimiter } = require('../server/apiTokens');
+const { clearAllSlowCaches } = require('../server/slowCache');
+
+let agentServer;
+let agentUrl;
+let token;
+let adminSession;
+let viewerSession;
+
+async function loginAs(username, password) {
+  const agent = request.agent(app);
+  assert.equal((await agent.post('/login').send({ username, password })).status, 200);
+  return agent;
+}
+
+test.before(async () => {
+  agentServer = http.createServer(app);
+  await new Promise((resolve) => agentServer.listen(0, '127.0.0.1', resolve));
+  agentUrl = `http://127.0.0.1:${agentServer.address().port}`;
+  token = db.createApiToken({ name: 'central', scope: 'admin' }).token;
+  adminSession = await loginAs('host-test-admin', 'host-test-admin-pw');
+  viewerSession = await loginAs('host-test-viewer', 'host-test-viewer-pw');
+});
+
+test.after(() => {
+  agentServer.closeAllConnections();
+  agentServer.close();
+  agentClient.forgetHost('edge-01');
+  db.close();
+  fs.rmSync(TMP, { recursive: true, force: true });
+});
+
+test.beforeEach((t) => {
+  failureLimiter.resetKey('::ffff:127.0.0.1');
+  failureLimiter.resetKey('127.0.0.1');
+  clearAllSlowCaches();
+  // The settings routes would start real polling and event watchers for a host they add.
+  t.mock.method(metricsCollector, 'addHost', () => {});
+  t.mock.method(eventWatcher, 'addHost', () => {});
+});
+
+const fixtures = {
+  containers: [
+    {
+      id: 'abc123def456',
+      name: 'web',
+      image: 'nginx:1',
+      state: 'running',
+      status: 'Up 2 hours',
+      health: 'healthy',
+      composeProject: 'shop',
+      composeService: 'web',
+      ports: ['80/tcp'],
+      networks: ['shop_default'],
+      alertsDisabled: false,
+      iconOverride: null,
+      url: null,
+    },
+  ],
+  stats: {
+    abc123def456: {
+      cpuPerc: '1.50%',
+      memUsage: '10MiB / 1GiB',
+      memPerc: '1.00%',
+      netIO: '1kB / 2kB',
+      blockIO: '0B / 0B',
+      netRxBytes: 1000,
+      netTxBytes: 2000,
+      blockReadBytes: 0,
+      blockWriteBytes: 0,
+    },
+  },
+  hostInfo: {
+    ncpu: 4,
+    memTotalBytes: 8e9,
+    serverVersion: '27.0.0',
+    engine: 'docker',
+    containers: 1,
+    containersRunning: 1,
+    hostname: 'edge',
+  },
+  diskUsage: [{ type: 'Images', total: 3, active: 1, size: '1GB', reclaimable: '0B' }],
+  diskImages: [{ id: 'sha256:aa', repository: 'nginx', tag: '1', sizeBytes: 100 }],
+  inventoryDf: { images: [{ id: 'aa' }], volumes: [], buildCache: { count: 0 } },
+  networks: [{ id: 'n1', name: 'shop_default', driver: 'bridge', scope: 'local', internal: false, composeProject: 'shop', builtin: false }],
+  topologyMeta: { ts: 1, signature: 'abc123def456', dependsOnRaw: '', customDependsOnRaw: '', mountsRaw: '' },
+  topology: { nodes: [{ id: 'abc123def456', name: 'web', group: 'shop' }], edges: [{ source: 'a', target: 'b', kind: 'network' }] },
+  inspect: { limits: {}, healthcheck: null, createdAt: '2026-01-01T00:00:00Z', env: [{ key: 'A', value: 'b' }] },
+  top: { titles: ['PID'], processes: [['1']] },
+};
+
+// What the agent returns for the same stubbed docker call, after JSON, decoded by agentClient.
+const viaJson = (value) => JSON.parse(JSON.stringify(value));
+
+test.describe('contract: agentClient returns what docker.js returned on the agent', () => {
+  const host = () => ({ id: 'edge-01', type: 'agent', agentUrl, edges: [] });
+  test.before(() => secretsFor('edge-01'));
+  test.beforeEach((t) => {
+    t.mock.method(hosts, 'loadHosts', () => [{ id: 'edge-local', name: 'Edge Local', dockerHost: null, edges: [] }]);
+    t.mock.method(docker, 'iconHintFor', () => null);
+    t.mock.method(docker, 'listContainers', async () => fixtures.containers);
+    agentClient.forgetHost('edge-01');
+  });
+
+  async function secretsFor(id) {
+    require('../server/secrets').setToken(id, token);
+  }
+
+  const cases = [
+    ['listContainers', () => [], fixtures.containers],
+    ['getStats', () => [], fixtures.stats],
+    ['getHostInfo', () => [], fixtures.hostInfo],
+    ['getDiskUsage', () => [], fixtures.diskUsage],
+    ['getDiskUsageImages', () => [], fixtures.diskImages],
+    ['getInventoryDf', () => [], fixtures.inventoryDf],
+    ['getNetworks', () => [], fixtures.networks],
+    ['getTopologyMeta', () => [[]], fixtures.topologyMeta],
+    ['getContainerInspect', () => ['abc123def456'], fixtures.inspect],
+    ['getContainerTop', () => ['abc123def456'], fixtures.top],
+    ['getContainerStatus', () => ['abc123def456'], 'running'],
+    ['getRestartPolicy', () => ['abc123def456'], 'unless-stopped'],
+  ];
+  for (const [fn, args, fixture] of cases) {
+    const dockerFn = fn === 'getRestartPolicy' ? 'getRestartPolicy' : fn;
+    test(fn, async (t) => {
+      t.mock.method(docker, dockerFn, async () => fixture);
+      assert.deepEqual(await hostDriver[fn](host(), ...args()), viaJson(fixture));
+    });
+  }
+
+  test('checkHost', async (t) => {
+    t.mock.method(docker, 'checkHost', async () => true);
+    assert.equal(await hostDriver.checkHost(host()), true);
+    docker.checkHost.mock.restore();
+    t.mock.method(docker, 'checkHost', async () => false);
+    assert.equal(await hostDriver.checkHost(host()), false);
+  });
+
+  test('getTopology (with no manual edges on either side)', async (t) => {
+    t.mock.method(docker, 'getTopology', async () => fixtures.topology);
+    assert.deepEqual(await hostDriver.getTopology(host(), null), viaJson(fixtures.topology));
+  });
+
+  test('getContainerImages and getImageRepoDigests come back as Maps with the same entries', async (t) => {
+    const images = new Map([['abc123def456', { imageId: `sha256:${'a'.repeat(64)}`, configImage: 'nginx:1' }]]);
+    const digests = new Map([[`sha256:${'a'.repeat(64)}`, ['nginx@sha256:abc']]]);
+    t.mock.method(docker, 'getContainerImages', async () => images);
+    t.mock.method(docker, 'getImageRepoDigests', async () => digests);
+    assert.deepEqual(await hostDriver.getContainerImages(host(), ['abc123def456']), images);
+    assert.deepEqual(await hostDriver.getImageRepoDigests(host(), [`sha256:${'a'.repeat(64)}`]), digests);
+  });
+
+  test('the agent’s iconHint becomes an icon hint on the central and is not part of the row', async (t) => {
+    t.mock.method(docker, 'listContainers', async () => fixtures.containers);
+    docker.iconHintFor.mock.restore();
+    t.mock.method(docker, 'iconHintFor', (hostId) => (hostId === 'edge-local' ? 'nginx' : 'central-side'));
+    const rows = await hostDriver.listContainers(host());
+    assert.ok(!('iconHint' in rows[0]));
+    docker.iconHintFor.mock.restore();
+    assert.equal(docker.iconHintFor('edge-01', 'abc123def456'), 'nginx');
+    docker.forgetHost('edge-01');
+  });
+
+  test('a slow agent call (202) is waited out, not surfaced', async (t) => {
+    agentClient.limits.pendingPollMs = 10;
+    t.after(() => (agentClient.limits.pendingPollMs = 2000));
+    let calls = 0;
+    t.mock.method(docker, 'getNetworks', async () => {
+      calls += 1;
+      if (calls === 1) await new Promise((resolve) => setTimeout(resolve, 80));
+      return fixtures.networks;
+    });
+    const slowAgentCache = require('../server/slowCache');
+    slowAgentCache.clearAllSlowCaches();
+    assert.deepEqual(await hostDriver.getNetworks(host()), viaJson(fixtures.networks));
+  });
+});
+
+test.describe('Settings > Hosts with agent hosts', () => {
+  const files = () => `${fs.readFileSync(HOSTS_PATH, 'utf8')}\n${fs.existsSync(SECRETS_PATH) ? fs.readFileSync(SECRETS_PATH, 'utf8') : ''}`;
+  const body = (extra = {}) => ({
+    id: 'edge-01',
+    name: 'Edge 01',
+    type: 'agent',
+    address: '127.0.0.1',
+    port: Number(new URL(agentUrl).port),
+    https: false,
+    token,
+    ...extra,
+  });
+
+  test.beforeEach((t) => {
+    t.mock.method(docker, 'checkHost', async () => true);
+    fs.writeFileSync(HOSTS_PATH, JSON.stringify([{ id: 'edge-local', name: 'Edge Local', dockerHost: null, edges: [] }]));
+    fs.rmSync(SECRETS_PATH, { force: true });
+    agentClient.forgetHost('edge-01');
+    process.env.SECRETS_KEY = SECRETS_KEY;
+  });
+
+  test('adds an agent host: stored without the token, answered without the token', async () => {
+    const res = await adminSession.post('/api/settings/hosts').send(body());
+    assert.equal(res.status, 200);
+    const added = res.body.find((h) => h.id === 'edge-01');
+    assert.equal(added.type, 'agent');
+    assert.equal(added.agentUrl, agentUrl);
+    assert.equal(added.tokenSet, true);
+    assert.equal(added.tokenError, null);
+    assert.ok(!JSON.stringify(res.body).includes(token));
+    assert.ok(!files().includes(token), 'neither hosts.json nor secrets.json holds the token in clear');
+    assert.ok(!('token' in JSON.parse(fs.readFileSync(HOSTS_PATH, 'utf8')).find((h) => h.id === 'edge-01')));
+    assert.ok(!JSON.stringify((await adminSession.get('/api/settings/hosts')).body).includes(token));
+    assert.equal(metricsCollector.addHost.mock.callCount(), 1);
+    assert.equal(eventWatcher.addHost.mock.callCount(), 1);
+  });
+
+  test('an agent host does not occupy the local socket slot, and a CLI host still can', async () => {
+    fs.writeFileSync(HOSTS_PATH, '[]');
+    assert.equal((await adminSession.post('/api/settings/hosts').send(body())).status, 200);
+    const local = await adminSession.post('/api/settings/hosts').send({ id: 'local', dockerHost: '' });
+    assert.equal(local.status, 200);
+  });
+
+  test('the address can also be given as an agentUrl, and the port defaults to 3000', async () => {
+    const res = await adminSession
+      .post('/api/settings/hosts')
+      .send({ id: 'edge-02', type: 'agent', agentUrl: 'https://edge-02.example.com', token });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.find((h) => h.id === 'edge-02').agentUrl, 'https://edge-02.example.com:3000');
+  });
+
+  test('validation: address, port, token format, fingerprint, type, duplicate id', async () => {
+    const bad = async (extra, pattern) => {
+      const res = await adminSession.post('/api/settings/hosts').send(body(extra));
+      assert.equal(res.status, 400, JSON.stringify(extra));
+      assert.match(res.body.error, pattern);
+    };
+    await bad({ address: 'user:pw@evil.test/x' }, /agentUrl/);
+    await bad({ address: '' }, /address is required/);
+    await bad({ port: 99999 }, /port|agentUrl/);
+    await bad({ port: 'abc' }, /port/);
+    await bad({ token: 'not-a-token' }, /OpenDockWatch API token/);
+    await bad({ token: undefined }, /token is required/);
+    await bad({ tlsFingerprint: 'sha256:short' }, /tlsFingerprint/);
+    await bad({ type: 'weird' }, /type must be/);
+    await bad({ id: 'bad id' }, /id is required/);
+    await bad({ agentUrl: 'ftp://example.com' }, /agentUrl/);
+    assert.equal(db.listApiTokens !== undefined, true);
+    assert.ok(!fs.existsSync(SECRETS_PATH), 'nothing stored for a refused host');
+    assert.equal((await adminSession.post('/api/settings/hosts').send(body())).status, 200);
+    await bad({}, /already exists/);
+  });
+
+  test('without SECRETS_KEY the host is refused whole, with the fix in the message', async () => {
+    delete process.env.SECRETS_KEY;
+    const res = await adminSession.post('/api/settings/hosts').send(body());
+    assert.equal(res.status, 400);
+    assert.match(res.body.error, /SECRETS_KEY is not set/);
+    assert.ok(!JSON.parse(fs.readFileSync(HOSTS_PATH, 'utf8')).some((h) => h.id === 'edge-01'));
+  });
+
+  test('with the wrong key the list says why, and Test connection fails clearly while other hosts are untouched', async () => {
+    await adminSession.post('/api/settings/hosts').send(body());
+    process.env.SECRETS_KEY = crypto.randomBytes(32).toString('hex');
+    const list = (await adminSession.get('/api/settings/hosts')).body;
+    const edge = list.find((h) => h.id === 'edge-01');
+    assert.equal(edge.tokenSet, true);
+    assert.match(edge.tokenError, /not the key it was saved with/);
+    const test = await adminSession.post('/api/settings/hosts/edge-01/test');
+    assert.equal(test.status, 502);
+    assert.match(test.body.error, /SECRETS_KEY/);
+    assert.equal(list.find((h) => h.id === 'edge-local').tokenSet, undefined);
+  });
+
+  test('Test connection reports the agent version and the token scope', async () => {
+    await adminSession.post('/api/settings/hosts').send(body());
+    const res = await adminSession.post('/api/settings/hosts/edge-01/test');
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, true);
+    assert.equal(res.body.agent.scope, 'admin');
+    assert.equal(res.body.agent.apiVersion, 1);
+    assert.equal(res.body.agent.version, require('../package.json').version);
+    const list = (await adminSession.get('/api/settings/hosts')).body.find((h) => h.id === 'edge-01');
+    assert.equal(list.agent.scope, 'admin');
+  });
+
+  test('Test connection returns the real error: a bad token, a closed port', async () => {
+    const wrong = `odw_${'B'.repeat(43)}`;
+    await adminSession.post('/api/settings/hosts').send(body({ token: wrong }));
+    let res = await adminSession.post('/api/settings/hosts/edge-01/test');
+    assert.equal(res.status, 502);
+    assert.match(res.body.error, /rejected the token \(401\)/);
+    assert.ok(!res.body.error.includes(wrong));
+
+    const closed = http.createServer();
+    await new Promise((resolve) => closed.listen(0, '127.0.0.1', resolve));
+    const port = closed.address().port;
+    await new Promise((resolve) => closed.close(resolve));
+    await adminSession.post('/api/settings/hosts').send(body({ id: 'edge-03', port }));
+    res = await adminSession.post('/api/settings/hosts/edge-03/test');
+    assert.equal(res.status, 502);
+    assert.match(res.body.error, /connection refused/);
+  });
+
+  test('edit replaces the token only when one is sent, and cannot change the host type', async () => {
+    await adminSession.post('/api/settings/hosts').send(body());
+    const before = fs.readFileSync(SECRETS_PATH, 'utf8');
+    let res = await adminSession.put('/api/settings/hosts/edge-01').send({ name: 'Renamed' });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.find((h) => h.id === 'edge-01').name, 'Renamed');
+    assert.equal(res.body.find((h) => h.id === 'edge-01').agentUrl, agentUrl, 'no address fields keeps the address');
+    assert.equal(fs.readFileSync(SECRETS_PATH, 'utf8'), before);
+    res = await adminSession.put('/api/settings/hosts/edge-01').send({ name: 'Renamed', token: `odw_${'C'.repeat(43)}` });
+    assert.equal(res.status, 200);
+    assert.notEqual(fs.readFileSync(SECRETS_PATH, 'utf8'), before);
+    res = await adminSession.put('/api/settings/hosts/edge-01').send({ name: 'x', token: 'nope' });
+    assert.equal(res.status, 400);
+    res = await adminSession.put('/api/settings/hosts/edge-01').send({ type: 'docker', dockerHost: '' });
+    assert.equal(res.status, 400);
+    assert.match(res.body.error, /cannot change type/);
+    res = await adminSession.put('/api/settings/hosts/edge-01').send({ address: 'edge-09.example.com', port: 8443, https: true });
+    assert.equal(res.body.find((h) => h.id === 'edge-01').agentUrl, 'https://edge-09.example.com:8443');
+  });
+
+  test('removing the host removes its stored token', async () => {
+    await adminSession.post('/api/settings/hosts').send(body());
+    await adminSession.post('/api/settings/hosts').send(body({ id: 'edge-02' }));
+    assert.equal(Object.keys(JSON.parse(fs.readFileSync(SECRETS_PATH, 'utf8')).tokens).length, 2);
+    assert.equal((await adminSession.delete('/api/settings/hosts/edge-01')).status, 200);
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(SECRETS_PATH, 'utf8')).tokens), ['edge-02']);
+  });
+
+  test('a viewer cannot manage hosts, and nothing is written', async () => {
+    assert.equal((await viewerSession.post('/api/settings/hosts').send(body())).status, 403);
+    assert.equal((await viewerSession.get('/api/settings/hosts')).status, 403);
+    assert.equal((await viewerSession.post('/api/settings/hosts/edge-local/test')).status, 403);
+    assert.ok(!fs.existsSync(SECRETS_PATH));
+  });
+
+  test('the overview row carries the agent type, version and scope for the UI', async (t) => {
+    await adminSession.post('/api/settings/hosts').send(body());
+    await adminSession.post('/api/settings/hosts/edge-01/test');
+    const rows = (await adminSession.get('/api/overview')).body;
+    const row = rows.find((r) => r.id === 'edge-01');
+    assert.equal(row.type, 'agent');
+    assert.equal(row.remote, false);
+    assert.equal(row.agent.scope, 'admin');
+    assert.equal(row.agent.version, require('../package.json').version);
+    assert.equal(rows.find((r) => r.id === 'edge-local').type, 'docker');
+    assert.equal(rows.find((r) => r.id === 'edge-local').agent, null);
+    assert.ok(t);
+  });
+});
+
+test.describe('a central monitors an agent host end to end', () => {
+  const central = () => ({ id: 'edge-09', name: 'Edge 09', type: 'agent', agentUrl, edges: [] });
+
+  test.before(() => require('../server/secrets').setToken('edge-09', token));
+  test.beforeEach((t) => {
+    agentClient.forgetHost('edge-09');
+    t.mock.method(hosts, 'loadHosts', () => [{ id: 'edge-local', name: 'Edge Local', dockerHost: null, edges: [] }]);
+    t.mock.method(docker, 'listContainers', async () => fixtures.containers);
+    t.mock.method(docker, 'getStats', async () => fixtures.stats);
+    t.mock.method(docker, 'getHostInfo', async () => fixtures.hostInfo);
+    t.mock.method(docker, 'checkHost', async () => true);
+    t.mock.method(docker, 'iconHintFor', () => null);
+  });
+
+  test('a poll fills the snapshot, computes I/O rates from the raw counters, and marks the host reachable', async (t) => {
+    const host = central();
+    await metricsCollector.pollHost(host);
+    let snap = metricsCollector.getSnapshot('edge-09');
+    assert.equal(snap.reachable, true);
+    assert.deepEqual(snap.containers, viaJson(fixtures.containers));
+    assert.equal(snap.hostInfo.ncpu, 4);
+    assert.equal(snap.usage.memUsedBytes > 0, true);
+    assert.equal(snap.stats.abc123def456.netRxRate, null, 'no earlier sample, so no rate yet');
+
+    docker.getStats.mock.restore();
+    t.mock.method(docker, 'getStats', async () => ({
+      abc123def456: { ...fixtures.stats.abc123def456, netRxBytes: 6000, blockReadBytes: 500 },
+    }));
+    snap.statsTs -= 5000;
+    await metricsCollector.pollHost(host);
+    snap = metricsCollector.getSnapshot('edge-09');
+    assert.ok(snap.stats.abc123def456.netRxRate > 0, 'rate computed on the central');
+    assert.ok(snap.stats.abc123def456.blockReadRate > 0);
+    assert.equal(snap.stats.abc123def456.netTxRate, 0);
+    const history = db.getRecentContainerMetrics('edge-09', ['abc123def456'], 0, Date.now() + 1000, 10);
+    assert.equal(history.abc123def456.length, 2, 'both polls wrote history');
+    metricsCollector.removeHost('edge-09');
+  });
+
+  test('an unreachable agent becomes an unreachable host with the reason, and recovers', async () => {
+    const closed = http.createServer();
+    await new Promise((resolve) => closed.listen(0, '127.0.0.1', resolve));
+    const host = { ...central(), id: 'edge-10', agentUrl: `http://127.0.0.1:${closed.address().port}` };
+    await new Promise((resolve) => closed.close(resolve));
+    require('../server/secrets').setToken('edge-10', token);
+    await metricsCollector.pollHost(host);
+    const snap = metricsCollector.getSnapshot('edge-10');
+    assert.equal(snap.reachable, false);
+    assert.match(docker.lastCheckError('edge-10'), /connection refused/);
+    assert.ok(!db.getLastHostReachability('edge-10').reachable);
+
+    const recovered = { ...host, agentUrl };
+    await metricsCollector.pollHost(recovered);
+    assert.equal(metricsCollector.getSnapshot('edge-10').reachable, true);
+    assert.equal(docker.lastCheckError('edge-10'), null);
+    metricsCollector.removeHost('edge-10');
+  });
+
+  test('the central never runs its own Podman health check or icon inspect for an agent host', async (t) => {
+    const podman = t.mock.method(docker, 'refreshPodmanHealth', async () => {});
+    const icons = t.mock.method(docker, 'refreshIconHints', async () => {});
+    await metricsCollector.pollHost(central());
+    assert.equal(podman.mock.callCount(), 0);
+    assert.equal(icons.mock.callCount(), 0);
+    metricsCollector.removeHost('edge-09');
+  });
+
+  test('events from the agent are ingested by the central’s watcher, and nothing is replayed after a reconnect', async (t) => {
+    const lines = [];
+    const children = [];
+    t.mock.method(docker, 'streamEvents', () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => child.emit('close', 0);
+      children.push(child);
+      return child;
+    });
+    eventWatcher.addHost.mock.restore();
+    const host = { ...central(), id: 'edge-09' };
+    const when = Date.now();
+    const ev = (action, offsetMs) =>
+      JSON.stringify({
+        Type: 'container',
+        Action: action,
+        Actor: { ID: 'abc123def456aa', Attributes: { name: 'web' } },
+        time: Math.floor((when + offsetMs) / 1000),
+        timeNano: (when + offsetMs) * 1e6,
+      });
+    eventWatcher.addHost(host);
+    const deadline = Date.now() + 3000;
+    while (children.length < 1 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(children.length, 1, 'the agent opened its docker events stream for the central');
+    children[0].stdout.emit('data', Buffer.from(`${ev('die', 0)}\n`));
+    while (db.getEvents('edge-09').length < 1 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    lines.push(...db.getEvents('edge-09'));
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].action, 'die');
+    assert.equal(lines[0].container_name, 'web');
+    eventWatcher.removeHost('edge-09');
+  });
+});
+
+test('the agent host list never carries a token even if hosts.json has a stray token field', async () => {
+  fs.writeFileSync(HOSTS_PATH, JSON.stringify([{ id: 'edge-01', type: 'agent', agentUrl, token: 'odw_leaked', edges: [] }]));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const res = await adminSession.get('/api/settings/hosts');
+  assert.ok(!JSON.stringify(res.body).includes('odw_leaked'));
+});

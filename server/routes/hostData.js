@@ -3,6 +3,7 @@ const { loadHosts } = require('../hosts');
 const { requireAdmin } = require('../auth');
 const { maskInspectForViewer } = require('../docker');
 const hostDriver = require('../hostDriver');
+const agentClient = require('../agentClient');
 const db = require('../db');
 const { computeContainerUptime, computeHostUptime } = require('../uptime');
 const { HISTORY_RANGES } = require('../historyRanges');
@@ -78,6 +79,7 @@ router.get('/overview', (req, res) => {
         openAlerts: db.countOpenAlerts(host.id),
         lastReachability: db.getLastHostReachability(host.id),
         imageUpdates: imageUpdates.countOutdated(host.id),
+        agentFacts: host.type === 'agent' ? agentClient.getFacts(host.id) : null,
       });
     })
   );

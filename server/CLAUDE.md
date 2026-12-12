@@ -6,11 +6,11 @@ Rules for changing `server/**`. Each rule below is a must-keep, and most are tes
 
 - `index.js`: app setup only (security headers, session, static assets, `/login`, `/healthz`, `/metrics`, vitals, boot/shutdown).
 - `routes/`: one router per area, mounted at `/` on `api`: `session`, `hostData`, `activity`, `settings`, `containers`, `apiTokens`. `routes/agent.js` is the exception: bearer-only, mounted on `app` (not `api`) when `AGENT_ENABLED=true`. `middleware.js` holds the param guards and timeouts. `dashboardData.js` holds the dashboard-bundle builders and their caches.
-- `hostDriver.js`: per-host dispatch in front of `docker.js`; callers use it for every host-touching call.
+- `hostDriver.js`: per-host dispatch in front of `docker.js` (CLI hosts) or `agentClient.js` (`type: "agent"` hosts); callers use it for every host-touching call.
 - `docker.js`: every docker CLI call (`execFile`/`spawn`, `-H <dockerHost>` per host via `hostArgs()`), plus the exported pure parsers.
 - Background jobs: `eventWatcher.js` (`docker events`), `metricsCollector.js` (5s poll plus the derived-interval disk poll), `statsWatcher.js` (`docker stats` stream). The first two share their lifecycle code through `restartingWatcher.js`.
 - `alerts.js`: the rule engine and webhook delivery. `db.js`: one better-sqlite3 database. `auth.js`: sessions and the admin/viewer roles. `apiTokens.js`: bearer tokens for the agent API. `watchdog.js`: stall detection and self-exit. `logger.js`: all log output.
-- Feature modules: `uptime.js`, `overview.js`, `inventory.js`, `imageUpdates.js`/`registry.js`/`imageRef.js`, `composeGroup.js`/`composeScripts.js`, `prometheus.js`, `sse.js`, `hosts.js`, `views.js`. Agent API support: `agentHost.js` (which host is served), `agentEvents.js` (the `/events` stream), `slowCache.js`.
+- Feature modules: `uptime.js`, `overview.js`, `inventory.js`, `imageUpdates.js`/`registry.js`/`imageRef.js`, `composeGroup.js`/`composeScripts.js`, `prometheus.js`, `sse.js`, `hosts.js`, `views.js`. Agent hosts: `agentClient.js`, `secrets.js`. Agent API support: `agentHost.js` (which host is served), `agentEvents.js` (the `/events` stream), `slowCache.js`.
 
 ## Staying responsive (the core constraint)
 
@@ -37,6 +37,8 @@ Rules for changing `server/**`. Each rule below is a must-keep, and most are tes
 - CSP: `script-src` must never gain `'unsafe-inline'`, and it must keep `'unsafe-eval'` (Vue compiles templates in the browser).
 - An API token is accepted only on `/api/agent/v1`, never on the session `/api`, and `requireApiToken` never reads the session. No route may return `token_hash` or a plaintext token after creation ([why](../docs/architecture/server.md#api-tokens)).
 - Every agent endpoint returns what the `docker.js` function of the same name returns (a Map goes out as an object), and serves from the collector snapshot where the UI does. The agent never serves an `ssh://` host. A request with a valid token gives its rate-limit hit back at once, so only bad tokens count ([why](../docs/architecture/server.md#agent-api)).
+- Agent tokens live only in `config/secrets.json` (AES-256-GCM under `SECRETS_KEY`), never in `hosts.json`, a response, a log line or an error message. Host routes answer through `publicHost(s)`. A missing or wrong key fails agent hosts only ([why](../docs/architecture/server.md#agent-host-tokens)).
+- `agentClient` returns what `docker.js` returns, never follows a redirect, and bounds every call in time, size and per-host concurrency ([why](../docs/architecture/server.md#agent-hosts-on-the-central)). An agent host has no `dockerHost`: never read that as "local" (use `hosts.isAgentHost`).
 - `/metrics` returns 404 when `METRICS_TOKEN` is unset, and compares tokens with `timingSafeEqual`.
 
 ## Database (`db.js`)

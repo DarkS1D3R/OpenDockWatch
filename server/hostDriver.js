@@ -1,8 +1,9 @@
 const docker = require('./docker');
+const agentClient = require('./agentClient');
 
-// Resolves a host's implementation. Phase 3 adds the agent branch keyed on host.type === 'agent'.
-function driverFor() {
-  return docker;
+// Resolves a host's implementation: an agent host goes to agentClient, anything else to docker.js.
+function driverFor(host) {
+  return host && host.type === 'agent' ? agentClient : docker;
 }
 
 // Every function that takes a host and talks to its daemon. Each wrapper looks the implementation

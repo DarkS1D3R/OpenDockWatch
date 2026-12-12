@@ -1,10 +1,11 @@
-const { loadHosts } = require('./hosts');
+const { loadHosts, isAgentHost } = require('./hosts');
 // Everything pollHost shells out with goes through the module object rather than a destructured
 // binding, so test/metricsCollector.test.js can swap it for a stub and drive the reachability
 // branches - which now depend on which of these calls fail - without a docker daemon. The pure
 // helpers below have nothing to mock and stay destructured.
 const docker = require('./docker');
 const hostDriver = require('./hostDriver');
+const agentClient = require('./agentClient');
 const { parseMemUsedBytes, computeIoRates, containerCounts, forgetHost: forgetDockerHost } = require('./docker');
 const statsWatcher = require('./statsWatcher');
 const hostUsage = require('./hostUsage');
@@ -129,7 +130,7 @@ async function pollHost(host) {
   // Sampled here rather than inside the reachable/hostInfo block below since it doesn't touch
   // Docker at all - null for a remote host (hostUsage.js). Persisted into the same host_metrics
   // row as the Docker cpuPercent/memUsedBytes so one history fetch covers both, server-persisted.
-  const localSystemUsage = docker.isSshHost(host) ? null : sampleLocalSystemUsage(host.id);
+  const localSystemUsage = docker.isSshHost(host) || isAgentHost(host) ? null : sampleLocalSystemUsage(host.id);
 
   // Keep serving the previous poll's containers/stats/hostInfo until fresh values are ready,
   // rather than clearing them up front - the docker calls below take a noticeable fraction of a
@@ -412,7 +413,11 @@ function scheduleDiskPolling(host, diskState) {
 // removeHost+addHost) host is monitored right away instead of needing a process restart.
 function addHost(host) {
   if (hostStates.has(host.id)) return;
-  logger.info('metrics.host.watching', { host: host.id, dockerHost: host.dockerHost || 'local', pollMs: POLL_MS });
+  logger.info('metrics.host.watching', {
+    host: host.id,
+    dockerHost: host.dockerHost || (isAgentHost(host) ? 'agent' : 'local'),
+    pollMs: POLL_MS,
+  });
   const pollState = { stopped: false, timer: null };
   const diskState = { stopped: false, timer: null, failures: 0, lastDurationMs: 0 };
   hostStates.set(host.id, { pollState, diskState });
@@ -439,6 +444,7 @@ function removeHost(hostId) {
   statsWatcher.removeHost(hostId);
   alerts.forgetHost(hostId);
   forgetDockerHost(hostId);
+  agentClient.forgetHost(hostId);
   logger.info('metrics.host.stopped', { host: hostId });
 }
 
