@@ -106,7 +106,7 @@ The Appearance tab holds two per-browser preferences, kept in that browser's loc
 
 ## API tokens
 
-Settings > API tokens (admin only) creates bearer tokens with a scope of `read`, `logs` or `admin`, shown once when created and revocable at any time. They are accepted only on the agent API (`/api/agent/v1`), never on the dashboard's own API, and only when `AGENT_ENABLED=true` is set. The read endpoints and their response shapes are listed in [agent-api.md](agent-api.md). On a headless instance, `npm run create-token -- --name central --scope admin` prints one (`--list` and `--revoke <id>` manage them).
+Settings > API tokens (admin only) creates bearer tokens with a scope of `read`, `logs` or `admin`, shown once when created and revocable at any time. They are accepted only on the agent API (`/api/agent/v1`), never on the dashboard's own API, and only when `AGENT_ENABLED=true` is set. The read endpoints and their response shapes are listed in [agent-api.md](agent-api.md). On a headless instance, `npm run create-token -- --name central --scope admin` prints one (`--list` and `--revoke <id>` manage them); inside the container image, which has no `npm`, run `node scripts/create-token.js` with the same flags.
 
 ## Agent hosts
 

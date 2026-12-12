@@ -108,8 +108,10 @@ Then create the token inside the container:
 
 ```
 docker compose up -d
-docker compose exec opendockwatch-agent npm run create-token -- --name central --scope admin
+docker compose exec opendockwatch-agent node scripts/create-token.js --name central --scope admin
 ```
+
+The image ships without `npm`, so inside the container the script runs with `node` directly.
 
 Every setting can go under `environment` as above or in a mounted `.env`. Check it with `curl http://edge-01.example.com:3000/healthz` (`ok`) and `curl -H "Authorization: Bearer odw_..." .../api/agent/v1/info`.
 
