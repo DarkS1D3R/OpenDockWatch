@@ -22,7 +22,7 @@ const imageUpdates = require('./imageUpdates');
 const statsWatcher = require('./statsWatcher');
 const prometheus = require('./prometheus');
 const { createWatchdog } = require('./watchdog');
-const { REQUEST_TIMEOUT_MS, STREAMING_PATH_RE, requestTimeout, requireHost, loggableUrl } = require('./routes/middleware');
+const { REQUEST_TIMEOUT_MS, isStreamingPath, requestTimeout, requireHost, loggableUrl } = require('./routes/middleware');
 const { getOpenLogStreams, router: containerRoutes } = require('./routes/containers');
 const { router: settingsRoutes } = require('./routes/settings');
 const sessionRoutes = require('./routes/session');
@@ -30,6 +30,7 @@ const hostDataRoutes = require('./routes/hostData');
 const activityRoutes = require('./routes/activity');
 const apiTokenRoutes = require('./routes/apiTokens');
 const agentRoutes = require('./routes/agent');
+const agentEvents = require('./agentEvents');
 const { version: appVersion } = require('../package.json');
 
 const app = express();
@@ -150,6 +151,7 @@ const SLOW_ROUTE_OVERRIDES = [
   { re: /\/compose\/[^/]+\/logs\/search$/, ms: REQUEST_TIMEOUT_MS },
   { re: /\/containers\/[^/]+\/(start|stop|restart)$/, ms: CONTAINER_ACTION_TIMEOUT_MS },
   { re: /\/disk-usage(\/images)?$/, ms: DISK_USAGE_TIMEOUT_MS },
+  { re: /^\/api\/agent\/v1\/(inventory\/df|networks)$/, ms: REQUEST_TIMEOUT_MS },
 ];
 
 function slowThresholdFor(path) {
@@ -161,7 +163,7 @@ app.use((req, res, next) => {
   // SSE routes are held open by design (see the connection-budget section of docs/architecture/server.md) - logging
   // one every time a log/event stream finally closes after minutes or hours would be noise, not
   // signal, and those already get their own open/close pair with heldSec.
-  if (STREAMING_PATH_RE.test(req.path)) return next();
+  if (isStreamingPath(req.path)) return next();
   const startedAt = Date.now();
   const threshold = slowThresholdFor(req.path);
   res.on('finish', () => {
@@ -464,6 +466,7 @@ if (require.main === module) {
     metricsCollector.stop();
     imageUpdates.stop();
     eventWatcher.stop();
+    agentEvents.closeAll();
     alerts.stop();
 
     const startedAt = Date.now();

@@ -7,10 +7,16 @@ const hostDriver = require('./hostDriver');
 const db = require('./db');
 const alerts = require('./alerts');
 const logger = require('./logger');
+const { EventEmitter } = require('events');
 const { Broadcaster } = require('./sse');
 const { createRestartingWatcher } = require('./restartingWatcher');
 
 const broadcaster = new Broadcaster();
+
+// Health transitions the collector synthesizes for Podman, republished per host so the agent API's
+// event stream can carry them (docs/architecture/server.md#agent-api). Channel: `host:<id>`.
+const synthesizedEvents = new EventEmitter();
+synthesizedEvents.setMaxListeners(0);
 
 // Podman's own steps around every start and exit (init, cleanup), and its one `exec` event for what
 // Docker reports as the exec_* trio. Podman names Docker's `destroy` `remove`.
@@ -80,6 +86,13 @@ function ingestEvent(event) {
     alerts.handleEvent(event);
   } catch (err) {
     logger.error('events.handle.failed', { host: event.hostId, action: event.action, error: err.message });
+  }
+  if (event.raw && event.raw.synthesized) {
+    try {
+      synthesizedEvents.emit(`host:${event.hostId}`, event);
+    } catch (err) {
+      logger.error('events.synthesized.failed', { host: event.hostId, error: err.message });
+    }
   }
 }
 
@@ -157,6 +170,7 @@ module.exports = {
   addHost,
   removeHost,
   broadcaster,
+  synthesizedEvents,
   parseEventLine,
   isBareHealthEvent,
   healthTransitionEvent,

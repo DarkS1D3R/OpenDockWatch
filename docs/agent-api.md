@@ -1,0 +1,97 @@
+# Agent API (v1)
+
+An OpenDockWatch instance with `AGENT_ENABLED=true` serves a small read API under `/api/agent/v1`, for another program (such as a central OpenDockWatch) to monitor the Docker or Podman host it runs on. It is separate from the dashboard's own `/api` and versioned on its own: v1 only gains fields.
+
+Every endpoint is the remote form of one function the server already uses to talk to a daemon. **Each one returns the same shape as the function of that name in `server/docker.js`**, so a client can hand the result to code written for a local host without translating it. Names, types and nesting are unchanged. Where an endpoint differs, this page says so.
+
+## Authentication
+
+`Authorization: Bearer odw_...` on every request. Create tokens in Settings > API tokens, or with `npm run create-token -- --name central --scope read`. Scopes are cumulative: `read` < `logs` < `admin`. A missing, malformed, unknown or revoked token is a `401`; a token whose scope is too low is a `403`. Ten failed (401) attempts from one address in 15 minutes block that address with `429`. The session cookie is never read.
+
+## Which host is served
+
+The API serves exactly one of the instance's configured hosts, chosen on each request so a config reload applies:
+
+- `AGENT_HOST_ID` set: that host. It must be a `unix://` host (for example a mounted Podman socket) or the local socket. An `ssh://` host is refused: an agent does not chain to other machines.
+- Otherwise: the configured host with no `dockerHost` (the local socket).
+
+If no host qualifies, every endpoint except `/token` answers `503 {"error": "..."}` naming the problem.
+
+## Errors
+
+A failed call answers `{ "error": "<message>" }`: `400` for a bad parameter, `409` for `top` on a stopped container, `502` when the docker call failed, `503` for the host problems above, `504` when a request outlives the server's request timeout.
+
+## Endpoints
+
+"Snapshot" means the agent's own collector, which polls every 5 seconds. Where an endpoint can use it, it does, so a request costs no docker call and is at most about 10 seconds old.
+
+| Endpoint                             | Scope | Query                 | Same shape as                                                             |
+| ------------------------------------ | ----- | --------------------- | ------------------------------------------------------------------------- |
+| `GET /token`                         | read  |                       | `{ name, scope }` of the calling token                                    |
+| `GET /info`                          | read  |                       | see below                                                                 |
+| `GET /check`                         | read  |                       | `{ reachable }`, from `docker.checkHost` (a boolean)                      |
+| `GET /containers`                    | read  | `fresh=1`             | `docker.listContainers`, plus `iconHint` per row                          |
+| `GET /stats`                         | read  |                       | `docker.getStats`                                                         |
+| `GET /host-info`                     | read  |                       | `docker.getHostInfo`                                                      |
+| `GET /disk-usage`                    | read  |                       | `{ rows, error }`: `rows` is `docker.getDiskUsage`, `error` a string/null |
+| `GET /disk-usage/images`             | read  |                       | `docker.getDiskUsageImages`                                               |
+| `GET /inventory/df`                  | read  |                       | `docker.getInventoryDf`, or `202 { refreshing: true }` (see below)        |
+| `GET /networks`                      | read  |                       | `docker.getNetworks`, or `202 { refreshing: true }`                       |
+| `GET /topology-meta`                 | read  |                       | `docker.getTopologyMeta`, built from the agent's own containers           |
+| `GET /topology`                      | read  |                       | `docker.getTopology`                                                      |
+| `GET /images`                        | read  | `ids=a,b,c` (max 500) | `docker.getContainerImages`, as an object (see below)                     |
+| `GET /repo-digests`                  | read  | `ids=a,b,c` (max 500) | `docker.getImageRepoDigests`, as an object                                |
+| `GET /containers/:id/inspect`        | read  |                       | `docker.getContainerInspect`, masked unless the token is `admin`          |
+| `GET /containers/:id/status`         | read  |                       | `docker.getContainerStatus` (a string, or `null`)                         |
+| `GET /containers/:id/restart-policy` | read  |                       | `docker.getRestartPolicy` (a string, or `null`)                           |
+| `GET /containers/:id/top`            | admin |                       | `docker.getContainerTop`; `409` when the container is not running         |
+| `GET /events`                        | read  | `since=<unix ms>`     | the raw lines of `docker events --format '{{json .}}'` (see below)        |
+
+`top` needs `admin`, not `read`: a process's command line is where passwords and tokens end up, and the dashboard's own top route is admin-only for the same reason. Inspect with a non-admin token has environment values and the healthcheck command masked, exactly as a viewer's does.
+
+### `/info`
+
+```json
+{
+  "agentVersion": "2.9.6",
+  "apiVersion": 1,
+  "capabilities": [
+    "info",
+    "check",
+    "containers",
+    "stats",
+    "host-info",
+    "disk-usage",
+    "inventory",
+    "topology",
+    "images",
+    "inspect",
+    "top",
+    "events"
+  ],
+  "host": { "id": "local", "name": "Edge 01" },
+  "engine": "docker",
+  "serverTime": 1700000000000
+}
+```
+
+`engine` is `"docker"`, `"podman"`, or `null` before the agent has read it. A client should refuse an `apiVersion` it does not know, and treat an unlisted capability as absent.
+
+### Extra and missing fields
+
+- **`/containers` rows** are `listContainers` rows plus `iconHint` (a logo slug or `null`), which the agent learns from a container's environment and a client cannot compute. `health` is already in each row, including health the agent tracked itself on Podman. The dashboard's other per-row fields (`restartCount1h`, `unexpectedRestarts1h`, `imageUpdate`) are not included: a client derives them from its own history.
+- **`/stats`** comes from the agent's snapshot, whose rows may already carry `netRxRate`, `netTxRate`, `blockReadRate` and `blockWriteRate`. The raw cumulative counters (`netRxBytes`, `netTxBytes`, `blockReadBytes`, `blockWriteBytes`) are always there, so a client can compute its own rates and ignore those four fields.
+- **`/images` and `/repo-digests`** return a `Map` in `docker.js`. Over JSON it is an object with the same keys: `{ "<container id>": { "imageId": "...", "configImage": "..." } }` and `{ "<image id>": ["repo@sha256:..."] }`. Ids are validated: container ids and names must match `[A-Za-z0-9][A-Za-z0-9_.-]*`, image ids `sha256:<hex>` or bare hex of 12 to 64 characters. Anything else, or more than 500 ids, is a `400`.
+- **`/disk-usage`** is `{ rows, error }`: the last measurement and the last failure, so an empty `rows` with an `error` reads as "could not measure".
+
+### Slow endpoints
+
+`/inventory/df` runs `docker system df -v`, which can take over a minute on some storage. The agent keeps one call in flight, caches the result for 15 seconds, and if the call has not finished after 40 seconds answers `202 { "refreshing": true }` and keeps measuring; ask again shortly. `/disk-usage/images` and a `/disk-usage` request with no snapshot yet make the live call and can answer `504`.
+
+### `/events`
+
+A held-open response with `Content-Type: application/x-ndjson`: one line per event, exactly the line `docker events --format '{{json .}}'` printed, so a consumer can feed it to the same parser it would use on a local child process. Lines are not filtered (exec and Podman bookkeeping events are included). A blank line is sent every 30 seconds so a proxy does not close an idle stream; consumers skip blank lines.
+
+- **`since`** (unix milliseconds) is passed to docker as `--since`, so a client that reconnects with the time of the last event it saw misses nothing. Events at the boundary may be sent again; deduplicate on `timeNano` and the actor.
+- **Podman health.** Podman does not report health changes in its event stream, so the agent works them out itself. Each one is written into the stream as a docker-shaped line (`Type`, `Action` such as `health_status: unhealthy`, `Actor`, `time`, `timeNano`) with an extra `"synthesized": "podman-health"` field. These are live only: they are not replayed by `since`.
+- At most 4 streams are open at once. A fifth from a token that already holds one replaces that token's oldest stream, so a central that dropped off without closing its connection can always reconnect; a fifth from any other token gets `429`. The agent stops the underlying docker process when the client disconnects, when docker exits, and when the agent shuts down. When the stream ends from the agent's side, reconnect with `since`.

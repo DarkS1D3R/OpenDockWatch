@@ -7,6 +7,7 @@ Design rationale for OpenDockWatch's `server/**`: the _why_ behind non-obvious d
 - [Route layout](#route-layout)
 - [Docker CLI shell-out and remote hosts](#docker-cli-shell-out-and-remote-hosts)
 - [Host driver](#host-driver)
+- [Agent API](#agent-api)
 - [Compose-group actions](#compose-group-actions)
 - [Compose scripts](#compose-scripts)
 - [Logger and secret redaction](#logger-and-secret-redaction)
@@ -68,6 +69,20 @@ Design rationale for OpenDockWatch's `server/**`: the _why_ behind non-obvious d
 Each wrapper looks the implementation up **at call time** (`driverFor(host)[name](host, ...args)`), not once at require time. Tests stub functions with `t.mock.method(docker, 'listContainers', ...)` after the modules are loaded, and a binding captured early would never see the stub.
 
 Pure parsers and per-`hostId` bookkeeping (`parseStatsLine`, `computeIoRates`, `cachedHostInfo`, `hostEngine`, `forgetHost`, `noteHostFailure`, `iconHintFor` and similar) stay on `docker.js`: they take no host object, or only an in-memory id key, and never reach a daemon. `test/hostDriver.test.js` derives the host-touching list from `hostDriver`'s exports and fails if any other `server/` file calls one of them on `docker`.
+
+## Agent API
+
+**The agent endpoints are a thin, versioned remote form of the `hostDriver` functions, so the central's future `agentClient.js` can return exactly what `docker.js` returns and nothing above `hostDriver` needs to know which kind of host it has.** The contract is [`docs/agent-api.md`](../agent-api.md); `test/agentApiRead.test.js` asserts for each endpoint that the JSON equals the stubbed function's result, which is what stops the two sides drifting. Two things cannot be verbatim: a `Map` (`getContainerImages`, `getImageRepoDigests`) goes out as an object, and the container rows gain `iconHint`, which only the agent can learn.
+
+**One host, chosen per request.** The API serves the host with no `dockerHost`, or the one `AGENT_HOST_ID` names if it is a `unix://` host (`server/agentHost.js`). An `ssh://` host is refused, so an agent never relays to a third machine and a stolen token reaches one daemon, not a network. It reads `hosts.js` on every request so a config reload applies, and answers 503 with the reason when nothing qualifies.
+
+**It serves from the collector snapshot wherever the UI routes do** (containers, stats, host info, disk usage, reachability), using the same `snapshot.reachable && snapshot.statsTs` rule as `containersFor`, so a central polling every 5 seconds costs the agent no docker call. The snapshot's stat rows have already been mutated with rate fields by the collector; that is harmless, since the raw counters are still there and the central computes its own rates from them. `/inventory/df` and `/networks` go through `slowCache.js`: one call in flight per host, a 15 second result cache (the Resources tab's forced-refresh floor), and a 202 once a caller has waited 40 seconds, under the 50 second request timeout, while the call keeps running.
+
+**`/events` hands the raw docker lines through.** `streamEvents(host, { since })` adds `--since <unix seconds>` (fractional, verified against a real daemon; the no-option argv is unchanged), and the route writes whole lines only, so a line injected between chunks cannot land mid-line. A central can wrap the response body as a child process and feed `parseEventLine` unchanged. Podman's synthesized health transitions are not in docker's stream, so `ingestEvent` republishes each one on `eventWatcher.synthesizedEvents` and every open stream writes it as a docker-shaped line; local behaviour is untouched. The stream is exempt from `requestTimeout` by an anchored path (`AGENT_STREAM_RE`), not by widening `STREAMING_PATH_RE`: the UI has its own JSON `/hosts/:hostId/events` that must keep its timeout. The child is killed on client close, child close or error, and shutdown (`agentEvents.closeAll`), concurrent streams are capped at 4, and a blank line every 30 seconds keeps a proxy's idle timeout from cutting a quiet stream (the central's line loop skips blanks).
+
+**At the 4-stream cap, a reconnect replaces the same token's oldest `/events` stream instead of getting 429.** A central that crashes or loses its network leaves a half-open TCP connection, and the agent only learns it is dead when a heartbeat write finally fails, which can take many minutes of TCP retransmits. A few such drops would otherwise fill the cap and lock that central out of events until they time out. Another token at the cap still gets 429, so one central can't take another's slots.
+
+**A request with a valid token gives its rate-limit hit back as soon as the token checks out.** `express-rate-limit` refunds a successful request's hit only on `finish`, and two kinds of request never emit it: an `/events` stream the client drops, and an ordinary request the central abandons on its own timeout (`/inventory/df` can wait 40s). Each would stay counted for 15 minutes, and ten would lock the central out of every endpoint with 429. So `requireApiToken` always ends with a step that decrements the hit itself, through the store it owns, and marks the request so the limiter's own `finish` refund doesn't run a second time. The limiter therefore only ever counts requests that never presented a valid token.
 
 ## Compose-group actions
 

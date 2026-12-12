@@ -1,12 +1,262 @@
 const express = require('express');
 const { requireApiToken } = require('../apiTokens');
+const { requireServedHost } = require('../agentHost');
+const { serveEvents } = require('../agentEvents');
+const { createSlowCache } = require('../slowCache');
+const hostDriver = require('../hostDriver');
+// The module object, for the pure helpers and per-host caches (iconHintFor, hostEngine, ...).
+const docker = require('../docker');
+const metricsCollector = require('../metricsCollector');
+const inventory = require('../inventory');
+const { requireContainerId, CONTAINER_ID_RE, dockerError } = require('./middleware');
+const { version: agentVersion } = require('../../package.json');
 
 // The agent API: bearer-token only, mounted outside the session-guarded `/api` (see index.js).
-// Phase 1 has the one endpoint; the rest of v1 lands here. Design: docs/architecture/server.md#api-tokens.
+// Each endpoint is the remote form of one hostDriver function. Design: docs/architecture/server.md#agent-api.
 const router = express.Router();
+
+const API_VERSION = 1;
+const CAPABILITIES = [
+  'info',
+  'check',
+  'containers',
+  'stats',
+  'host-info',
+  'disk-usage',
+  'inventory',
+  'topology',
+  'images',
+  'inspect',
+  'top',
+  'events',
+];
+const MAX_IDS = 500;
+// Under REQUEST_TIMEOUT_MS, so a slow call answers 202 instead of a 504.
+const SLOW_WAIT_MS = 40_000;
+const IMAGE_ID_RE = /^(sha256:)?[0-9a-f]{12,64}$/;
+
+const dfCache = createSlowCache((host) => hostDriver.getInventoryDf(host), {
+  ttlMs: inventory.MIN_FORCED_REFRESH_MS,
+  waitMs: SLOW_WAIT_MS,
+});
+const networksCache = createSlowCache((host) => hostDriver.getNetworks(host), {
+  ttlMs: inventory.MIN_FORCED_REFRESH_MS,
+  waitMs: SLOW_WAIT_MS,
+});
+
+const read = [requireApiToken('read'), requireServedHost];
+
+// The collector's snapshot when it has a usable poll, the same rule as the UI's containersFor.
+function usableSnapshot(host) {
+  const snapshot = metricsCollector.getSnapshot(host.id);
+  return snapshot && snapshot.reachable && snapshot.statsTs ? snapshot : null;
+}
+
+function handler(fn) {
+  return async (req, res) => {
+    try {
+      await fn(req, res);
+    } catch (err) {
+      dockerError(res, err);
+    }
+  };
+}
+
+// ?ids=a,b,c -> a validated array, or null after answering 400.
+function parseIds(req, res, idRe, what) {
+  const raw = req.query.ids;
+  if (raw === undefined || raw === '') return [];
+  if (typeof raw !== 'string') {
+    res.status(400).json({ error: 'ids must be one comma-separated value' });
+    return null;
+  }
+  const ids = raw.split(',');
+  if (ids.length > MAX_IDS) {
+    res.status(400).json({ error: `too many ids (max ${MAX_IDS})` });
+    return null;
+  }
+  if (!ids.every((id) => idRe.test(id))) {
+    res.status(400).json({ error: `invalid ${what} id` });
+    return null;
+  }
+  return ids;
+}
 
 router.get('/token', requireApiToken('read'), (req, res) => {
   res.json({ name: req.apiToken.name, scope: req.apiToken.scope });
 });
 
+router.get('/info', ...read, (req, res) => {
+  const host = req.odwHost;
+  const snapshot = metricsCollector.getSnapshot(host.id);
+  const hostInfo = snapshot && snapshot.hostInfo;
+  res.json({
+    agentVersion,
+    apiVersion: API_VERSION,
+    capabilities: CAPABILITIES,
+    host: { id: host.id, name: host.name || (hostInfo && hostInfo.hostname) || host.id },
+    engine: docker.hostEngine(host.id) || (hostInfo && hostInfo.engine) || null,
+    serverTime: Date.now(),
+  });
+});
+
+router.get(
+  '/check',
+  ...read,
+  handler(async (req, res) => {
+    const snapshot = metricsCollector.getSnapshot(req.odwHost.id);
+    if (snapshot && snapshot.ts) return res.json({ reachable: snapshot.reachable });
+    res.json({ reachable: await hostDriver.checkHost(req.odwHost) });
+  })
+);
+
+router.get(
+  '/containers',
+  ...read,
+  handler(async (req, res) => {
+    const host = req.odwHost;
+    const snapshot = req.query.fresh === '1' ? null : usableSnapshot(host);
+    const containers = snapshot ? snapshot.containers : await hostDriver.listContainers(host);
+    // Copies: the snapshot's rows are the collector's own. iconHint is the one thing the central cannot compute.
+    res.json(containers.map((c) => ({ ...c, iconHint: docker.iconHintFor(host.id, c.id) })));
+  })
+);
+
+router.get(
+  '/stats',
+  ...read,
+  handler(async (req, res) => {
+    const snapshot = usableSnapshot(req.odwHost);
+    res.json(snapshot ? snapshot.stats : await hostDriver.getStats(req.odwHost));
+  })
+);
+
+router.get(
+  '/host-info',
+  ...read,
+  handler(async (req, res) => {
+    const snapshot = metricsCollector.getSnapshot(req.odwHost.id);
+    if (snapshot && snapshot.reachable && snapshot.hostInfo) return res.json(snapshot.hostInfo);
+    res.json(docker.cachedHostInfo(req.odwHost.id) || (await hostDriver.getHostInfo(req.odwHost)));
+  })
+);
+
+router.get(
+  '/disk-usage',
+  ...read,
+  handler(async (req, res) => {
+    const snapshot = metricsCollector.getSnapshot(req.odwHost.id);
+    if (snapshot && (snapshot.diskUsage || snapshot.diskUsageError)) {
+      return res.json({ rows: snapshot.diskUsage || [], error: snapshot.diskUsageError || null });
+    }
+    res.json({ rows: await hostDriver.getDiskUsage(req.odwHost), error: null });
+  })
+);
+
+router.get(
+  '/disk-usage/images',
+  ...read,
+  handler(async (req, res) => {
+    res.json(await hostDriver.getDiskUsageImages(req.odwHost));
+  })
+);
+
+function slowRoute(cache) {
+  return handler(async (req, res) => {
+    const result = await cache.get(req.odwHost);
+    if (result.pending) return res.status(202).json({ refreshing: true });
+    res.json(result.value);
+  });
+}
+
+router.get('/inventory/df', ...read, slowRoute(dfCache));
+router.get('/networks', ...read, slowRoute(networksCache));
+
+router.get(
+  '/topology-meta',
+  ...read,
+  handler(async (req, res) => {
+    const snapshot = usableSnapshot(req.odwHost);
+    const containers = snapshot ? snapshot.containers : await hostDriver.listContainers(req.odwHost);
+    res.json(await hostDriver.getTopologyMeta(req.odwHost, containers));
+  })
+);
+
+router.get(
+  '/topology',
+  ...read,
+  handler(async (req, res) => {
+    res.json(await hostDriver.getTopology(req.odwHost, metricsCollector.getSnapshot(req.odwHost.id)));
+  })
+);
+
+// Both functions return a Map; it goes out as a plain object keyed the same way.
+router.get(
+  '/images',
+  ...read,
+  handler(async (req, res) => {
+    const ids = parseIds(req, res, CONTAINER_ID_RE, 'container');
+    if (!ids) return;
+    res.json(Object.fromEntries(await hostDriver.getContainerImages(req.odwHost, ids)));
+  })
+);
+
+router.get(
+  '/repo-digests',
+  ...read,
+  handler(async (req, res) => {
+    const ids = parseIds(req, res, IMAGE_ID_RE, 'image');
+    if (!ids) return;
+    res.json(Object.fromEntries(await hostDriver.getImageRepoDigests(req.odwHost, ids)));
+  })
+);
+
+// Masked unless the token is admin, the way the UI masks for a viewer.
+router.get(
+  '/containers/:id/inspect',
+  ...read,
+  requireContainerId,
+  handler(async (req, res) => {
+    const inspect = await hostDriver.getContainerInspect(req.odwHost, req.params.id);
+    res.json(req.apiToken.scope === 'admin' ? inspect : docker.maskInspectForViewer(inspect));
+  })
+);
+
+router.get(
+  '/containers/:id/status',
+  ...read,
+  requireContainerId,
+  handler(async (req, res) => {
+    res.json(await hostDriver.getContainerStatus(req.odwHost, req.params.id));
+  })
+);
+
+router.get(
+  '/containers/:id/restart-policy',
+  ...read,
+  requireContainerId,
+  handler(async (req, res) => {
+    res.json(await hostDriver.getRestartPolicy(req.odwHost, req.params.id));
+  })
+);
+
+// Admin like the UI's own top route: a process command line is where passwords and tokens end up.
+router.get('/containers/:id/top', requireApiToken('admin'), requireServedHost, requireContainerId, async (req, res) => {
+  try {
+    res.json(await hostDriver.getContainerTop(req.odwHost, req.params.id));
+  } catch (err) {
+    if (/is not running/i.test(err.stderr || err.message)) return res.status(409).json({ error: 'container is not running' });
+    dockerError(res, err);
+  }
+});
+
+// `since` is unix ms; garbage is a 400 rather than a silent full replay.
+router.get('/events', requireApiToken('read'), requireServedHost, (req, res) => {
+  const raw = req.query.since;
+  if (raw !== undefined && !/^\d{1,16}$/.test(raw)) return res.status(400).json({ error: 'since must be unix milliseconds' });
+  serveEvents(req, res, raw === undefined ? null : Number(raw));
+});
+
 module.exports = router;
+module.exports.MAX_IDS = MAX_IDS;
+module.exports.SLOW_WAIT_MS = SLOW_WAIT_MS;

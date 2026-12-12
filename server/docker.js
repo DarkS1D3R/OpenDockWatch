@@ -1321,8 +1321,15 @@ function mergeLogSearch(results, limit) {
   return { matches: all.slice(-limit), matched, truncated: matched > Math.min(all.length, limit), failed, timedOut };
 }
 
-function streamEvents(host) {
-  return spawn('docker', [...hostArgs(host), 'events', '--format', '{{json .}}']);
+// `since` (unix ms) becomes docker's fractional unix seconds. No option keeps the argv unchanged.
+function eventsArgs(host, { since } = {}) {
+  const args = [...hostArgs(host), 'events', '--format', '{{json .}}'];
+  if (Number.isFinite(since) && since > 0) args.push('--since', (since / 1000).toFixed(3));
+  return args;
+}
+
+function streamEvents(host, options) {
+  return spawn('docker', eventsArgs(host, options));
 }
 
 // The streaming form of `docker stats`: one long-lived process per host that reprints every
@@ -1493,6 +1500,7 @@ module.exports = {
   mergeLogSearch,
   LOG_TS_RE,
   streamEvents,
+  eventsArgs,
   streamStats,
   getStats,
   statsRowToSample,

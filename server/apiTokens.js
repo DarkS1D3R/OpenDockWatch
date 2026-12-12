@@ -1,5 +1,7 @@
 const crypto = require('crypto');
 const rateLimit = require('express-rate-limit');
+
+const { MemoryStore, ipKeyGenerator } = rateLimit;
 const db = require('./db');
 const logger = require('./logger');
 
@@ -57,11 +59,18 @@ const touchLastUsed = createTouchThrottle((id, ts) => db.touchApiToken(id, ts));
 // not guessing, and counting it would lock a central out over an ordinary error. Logged once per window.
 const FAILURE_WINDOW_MS = 15 * 60 * 1000;
 const limitedLoggedAt = new Map();
+// Held here so a request with a valid token can give its hit back early (releaseHit).
+const failureStore = new MemoryStore();
 const failureLimiter = rateLimit({
+  store: failureStore,
+  keyGenerator: (req) => {
+    req.apiTokenLimitKey = ipKeyGenerator(req.ip);
+    return req.apiTokenLimitKey;
+  },
   windowMs: FAILURE_WINDOW_MS,
   limit: 10,
   skipSuccessfulRequests: true,
-  requestWasSuccessful: (req, res) => res.statusCode !== 401,
+  requestWasSuccessful: (req, res) => res.statusCode !== 401 && !req.apiTokenHitReleased,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'too many failed token attempts, try again later' },
@@ -99,9 +108,21 @@ function authenticate(requiredScope) {
   };
 }
 
+// The limiter refunds a hit only on 'finish', which a dropped stream or a request the central gave
+// up on never emits. Refunding as soon as the token checks out means only bad tokens ever count.
+function releaseHit(req) {
+  if (req.apiTokenHitReleased || !req.apiTokenLimitKey) return;
+  req.apiTokenHitReleased = true;
+  Promise.resolve(failureStore.decrement(req.apiTokenLimitKey)).catch(() => {});
+}
+
 function requireApiToken(requiredScope) {
   if (!SCOPES.includes(requiredScope)) throw new Error(`unknown scope "${requiredScope}"`);
-  return [failureLimiter, authenticate(requiredScope)];
+  const release = (req, res, next) => {
+    releaseHit(req);
+    next();
+  };
+  return [failureLimiter, authenticate(requiredScope), release];
 }
 
 module.exports = {

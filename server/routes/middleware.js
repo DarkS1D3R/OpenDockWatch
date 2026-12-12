@@ -70,6 +70,15 @@ function requireHostQuery(req, res, next) {
 // any request at all. So: answer, always, even 504. SSE routes are exempt by path suffix.
 const STREAMING_PATH_RE = /\/(logs|logs\/download|events\/stream)$/;
 
+// The agent API's NDJSON event stream. Anchored to the whole path: the UI has its own JSON
+// `/hosts/:hostId/events` route that must keep its timeout.
+const AGENT_STREAM_RE = /^\/api\/agent\/v1\/events\/?$/;
+
+// Takes the full path (baseUrl + path), which is what both callers can build.
+function isStreamingPath(fullPath) {
+  return STREAMING_PATH_RE.test(fullPath) || AGENT_STREAM_RE.test(fullPath);
+}
+
 // The compose-group route runs its levels sequentially, each up to CONTAINER_ACTION_TIMEOUT_MS,
 // so REQUEST_TIMEOUT_MS's single-docker-call budget doesn't hold for it - it sizes its own timeout
 // with armResponseTimeout instead of the blanket one below. See routes/containers.js.
@@ -104,7 +113,7 @@ function armResponseTimeout(req, res, ms) {
 
 function requestTimeout(ms) {
   return (req, res, next) => {
-    if (STREAMING_PATH_RE.test(req.path) || COMPOSE_GROUP_PATH_RE.test(req.path)) return next();
+    if (isStreamingPath(req.baseUrl + req.path) || COMPOSE_GROUP_PATH_RE.test(req.path)) return next();
     armResponseTimeout(req, res, ms);
     next();
   };
@@ -120,6 +129,8 @@ function dockerError(res, err, status = 502) {
 module.exports = {
   REQUEST_TIMEOUT_MS,
   STREAMING_PATH_RE,
+  isStreamingPath,
+  CONTAINER_ID_RE,
   intParam,
   tailParam,
   requireContainerId,
