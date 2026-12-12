@@ -2,13 +2,16 @@ const express = require('express');
 const { requireApiToken } = require('../apiTokens');
 const { requireServedHost } = require('../agentHost');
 const { serveEvents } = require('../agentEvents');
+const { serveLogs } = require('../agentLogs');
+const logQueries = require('../logQueries');
+const logger = require('../logger');
 const { createSlowCache } = require('../slowCache');
 const hostDriver = require('../hostDriver');
 // The module object, for the pure helpers and per-host caches (iconHintFor, hostEngine, ...).
 const docker = require('../docker');
 const metricsCollector = require('../metricsCollector');
 const inventory = require('../inventory');
-const { requireContainerId, CONTAINER_ID_RE, dockerError } = require('./middleware');
+const { requireContainerId, CONTAINER_ID_RE, dockerError, tailParam, intParam } = require('./middleware');
 const { version: agentVersion } = require('../../package.json');
 
 // The agent API: bearer-token only, mounted outside the session-guarded `/api` (see index.js).
@@ -29,10 +32,14 @@ const CAPABILITIES = [
   'inspect',
   'top',
   'events',
+  'logs',
 ];
 const MAX_IDS = 500;
 // Under REQUEST_TIMEOUT_MS, so a slow call answers 202 instead of a 504.
 const SLOW_WAIT_MS = 40_000;
+// What docker's --since accepts from the central's toISOString(); anything else could be read as a flag.
+const SINCE_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+const MAX_SEARCH_BUDGET_MS = logQueries.LOG_SEARCH_DEADLINE_MS;
 const IMAGE_ID_RE = /^(sha256:)?[0-9a-f]{12,64}$/;
 
 const dfCache = createSlowCache((host) => hostDriver.getInventoryDf(host), {
@@ -249,6 +256,79 @@ router.get('/containers/:id/top', requireApiToken('admin'), requireServedHost, r
     dockerError(res, err);
   }
 });
+
+const logs = [requireApiToken('logs'), requireServedHost];
+
+// Live `docker logs -f`: raw text lines held open, blank lines are heartbeats. Wire format: server.md#agent-api.
+router.get('/containers/:id/logs', ...logs, requireContainerId, (req, res) => {
+  serveLogs('stream', req, res, { tail: tailParam(req.query.tail, 200) });
+});
+
+router.get('/containers/:id/logs/download', ...logs, requireContainerId, (req, res) => {
+  serveLogs('download', req, res, { tail: tailParam(req.query.tail, 5000) });
+});
+
+router.get(
+  '/containers/:id/logs/history',
+  ...logs,
+  requireContainerId,
+  handler(async (req, res) => {
+    const parsed = logQueries.parseHistoryQuery(req.query);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    res.json(await logQueries.readHistory(req.odwHost, req.params.id, parsed));
+  })
+);
+
+// One container's scan, the remote form of docker.searchLogs. The budget is relative, not an epoch
+// deadline: the central's clock is not this one's. The query is never logged.
+router.get(
+  '/containers/:id/logs/search',
+  ...logs,
+  requireContainerId,
+  handler(async (req, res) => {
+    const { q, since } = req.query;
+    if (typeof q !== 'string' || !q.trim()) return res.status(400).json({ error: 'q is required' });
+    if (q.length > 200) return res.status(400).json({ error: 'q must be at most 200 characters' });
+    if (typeof since !== 'string' || !SINCE_ISO_RE.test(since))
+      return res.status(400).json({ error: 'since must be an ISO UTC timestamp' });
+    const limit = intParam(req.query.limit, 500, 2000) || 500;
+    const budget = Math.max(1, intParam(req.query.budgetMs, MAX_SEARCH_BUDGET_MS, MAX_SEARCH_BUDGET_MS));
+    logger.info('logs.search', { host: req.odwHost.id, container: req.params.id, token: req.apiToken.name });
+    res.json(await hostDriver.searchLogs(req.odwHost, req.params.id, { since, query: q.trim(), limit, deadline: Date.now() + budget }));
+  })
+);
+
+// Compose-wide search, the same answer as the dashboard's route. A direct client's form; a central
+// asks container by container (above) because its own route already does the project fan-out.
+router.get(
+  '/compose/:project/logs/search',
+  ...logs,
+  handler(async (req, res) => {
+    const host = req.odwHost;
+    const { project } = req.params;
+    const parsed = logQueries.parseSearchQuery(req.query);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    if (!logQueries.startSearch())
+      return res.status(429).json({ error: 'Another log search is still running - try again in a few seconds' });
+    try {
+      const snapshot = usableSnapshot(host);
+      const containers = snapshot ? snapshot.containers : await hostDriver.listContainers(host);
+      const group = containers.filter((c) => c.composeProject === project);
+      if (!group.length) return res.status(404).json({ error: 'no such compose project on this host' });
+      logger.info('logs.search', {
+        host: host.id,
+        project,
+        containers: group.length,
+        sinceMinutes: parsed.sinceMinutes,
+        token: req.apiToken.name,
+      });
+      const found = await logQueries.searchGroup(host, group, parsed);
+      res.json({ project, query: parsed.query, sinceMinutes: parsed.sinceMinutes, ...found });
+    } finally {
+      logQueries.endSearch();
+    }
+  })
+);
 
 // `since` is unix ms; garbage is a 400 rather than a silent full replay.
 router.get('/events', requireApiToken('read'), requireServedHost, (req, res) => {

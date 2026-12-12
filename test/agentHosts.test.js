@@ -218,22 +218,8 @@ test.describe('hostDriver dispatch', () => {
     for (const name of names) assert.equal(typeof agentClient[name], 'function', name);
   });
 
-  test('the not-yet-supported functions fail with a clear error the callers already handle', async () => {
-    for (const fn of ['containerAction', 'getLogsBefore', 'getLogsAfter', 'searchLogs']) {
-      await assert.rejects(agentClient[fn](agent, 'abc'), { message: /not supported on agent hosts yet/ }, fn);
-    }
-    for (const fn of ['streamLogs', 'downloadLogs']) {
-      const child = agentClient[fn](agent, 'abc');
-      const seen = [];
-      child.on('error', (err) => seen.push(['error', err.message]));
-      child.on('close', () => seen.push(['close']));
-      await new Promise((resolve) => setImmediate(resolve));
-      await new Promise((resolve) => setImmediate(resolve));
-      assert.equal(seen[0][0], 'error');
-      assert.match(seen[0][1], /not supported on agent hosts yet/);
-      assert.deepEqual(seen[1], ['close']);
-      assert.equal(typeof child.stdout.pipe, 'function', 'downloadLogs pipes stdout');
-    }
+  test('container actions are not supported yet and fail with an error the callers already handle', async () => {
+    await assert.rejects(agentClient.containerAction(agent, 'abc', 'stop'), { message: /not supported on agent hosts yet/ });
   });
 
   test('the stats stream is inert: it never prints, and closes when killed', async () => {

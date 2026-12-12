@@ -21,9 +21,13 @@ const limits = {
   requestTimeoutMs: 10_000,
   slowRequestTimeoutMs: 60_000,
   maxConcurrent: 6,
+  maxLogConcurrent: 3,
   maxQueueWaitMs: 15_000,
   metaTtlMs: 5 * 60_000,
   eventIdleMs: 90_000,
+  logIdleMs: 90_000,
+  downloadIdleMs: 120_000,
+  logSearchSlackMs: 10_000,
   pendingPollMs: 2_000,
   pendingMaxMs: 5 * 60_000,
   maxBodyBytes: 32 * 1024 * 1024,
@@ -44,8 +48,10 @@ function newState(id, parsed) {
     url,
     transport: url.protocol === 'https:' ? https : http,
     agent: new Agent({ keepAlive: true, maxSockets: limits.maxConcurrent + 2 }),
-    active: 0,
-    queue: [],
+    pools: {
+      main: { active: 0, queue: [], max: () => limits.maxConcurrent },
+      logs: { active: 0, queue: [], max: () => limits.maxLogConcurrent },
+    },
     meta: null,
     metaPromise: null,
     lastError: null,
@@ -68,9 +74,12 @@ function stateFor(host) {
   return state;
 }
 
-function acquire(state) {
-  if (state.active < limits.maxConcurrent) {
-    state.active += 1;
+// Two pools per host: polls and data calls in 'main', history and search in 'logs', so a slow
+// log scan can never leave the poll waiting out its queue and raise a false host-unreachable.
+function acquire(state, poolName = 'main') {
+  const pool = state.pools[poolName];
+  if (pool.active < pool.max()) {
+    pool.active += 1;
     return Promise.resolve();
   }
   return new Promise((resolve, reject) => {
@@ -78,21 +87,26 @@ function acquire(state) {
       resolve,
       reject,
       timer: setTimeout(() => {
-        state.queue.splice(state.queue.indexOf(waiter), 1);
-        reject(agentError(`agent at ${state.url.host} is busy: ${limits.maxConcurrent} requests already in flight`, { timedOut: true }));
+        pool.queue.splice(pool.queue.indexOf(waiter), 1);
+        reject(
+          agentError(`agent at ${state.url.host} is busy: ${pool.max()} ${poolName === 'logs' ? 'log ' : ''}requests already in flight`, {
+            timedOut: true,
+          })
+        );
       }, limits.maxQueueWaitMs),
     };
-    state.queue.push(waiter);
+    pool.queue.push(waiter);
   });
 }
 
-function release(state) {
-  const next = state.queue.shift();
+function release(state, poolName = 'main') {
+  const pool = state.pools[poolName];
+  const next = pool.queue.shift();
   if (next) {
     clearTimeout(next.timer);
     next.resolve();
   } else {
-    state.active = Math.max(0, state.active - 1);
+    pool.active = Math.max(0, pool.active - 1);
   }
 }
 
@@ -199,8 +213,8 @@ function track(host, err) {
   return undefined;
 }
 
-async function send(host, state, token, pathname, { query, timeoutMs = limits.requestTimeoutMs } = {}) {
-  await acquire(state);
+async function send(host, state, token, pathname, { query, timeoutMs = limits.requestTimeoutMs, pool = 'main' } = {}) {
+  await acquire(state, pool);
   let res;
   try {
     res = await rawGet(state, token, pathname, query, timeoutMs);
@@ -210,7 +224,7 @@ async function send(host, state, token, pathname, { query, timeoutMs = limits.re
     track(host, err);
     throw err;
   } finally {
-    release(state);
+    release(state, pool);
   }
   if (res.status >= 300) {
     const err = statusError(state, pathname, res.status, res.body);
@@ -260,10 +274,18 @@ function ensureCompatible(host, state, token) {
   return state.metaPromise;
 }
 
+// An agent that predates a feature does not list it in /info; say so instead of failing on a 404.
+function requireCapability(meta, capability) {
+  if (!meta.capabilities.includes(capability)) {
+    throw agentError(`this agent's version does not serve ${capability}; upgrade it`, { code: 'ECAPABILITY', capability });
+  }
+}
+
 async function get(host, pathname, options = {}) {
   const state = stateFor(host);
   const token = secrets.getToken(host.id);
-  await ensureCompatible(host, state, token);
+  const meta = await ensureCompatible(host, state, token);
+  if (options.needs) requireCapability(meta, options.needs);
   const res = await send(host, state, token, pathname, options);
   track(host, null);
   return res;
@@ -284,6 +306,7 @@ function getFacts(hostId) {
     apiVersion: meta.apiVersion || null,
     scope: meta.scope || null,
     engine: meta.engine || null,
+    capabilities: meta.capabilities || null,
     error: meta.error || null,
   };
 }
@@ -292,9 +315,11 @@ function forgetHost(hostId) {
   const state = states.get(hostId);
   if (!state) return;
   states.delete(hostId);
-  for (const waiter of state.queue.splice(0)) {
-    clearTimeout(waiter.timer);
-    waiter.reject(agentError(`host "${hostId}" was removed or changed while this request waited`));
+  for (const pool of Object.values(state.pools)) {
+    for (const waiter of pool.queue.splice(0)) {
+      clearTimeout(waiter.timer);
+      waiter.reject(agentError(`host "${hostId}" was removed or changed while this request waited`));
+    }
   }
   state.agent.destroy();
 }
@@ -470,35 +495,181 @@ function unsupported(what) {
 async function containerAction() {
   throw unsupported('Container actions');
 }
-async function getLogsBefore() {
-  throw unsupported('Log history');
-}
-async function getLogsAfter() {
-  throw unsupported('Log history');
-}
-async function searchLogs() {
-  throw unsupported('Log search');
+// `docker.searchLogs`, one container: the agent takes a relative budget, since its clock is not ours.
+async function searchLogs(host, id, { since, query, limit, deadline }) {
+  const budgetMs = Math.floor(deadline - Date.now());
+  if (budgetMs <= 0) return { lines: [], matched: 0, timedOut: true };
+  const res = await get(host, cidPath(id, 'logs/search'), {
+    query: { q: query, since, limit, budgetMs },
+    timeoutMs: budgetMs + limits.logSearchSlackMs,
+    needs: 'logs',
+    pool: 'logs',
+  });
+  return res.body;
 }
 
-// A child that fails on the next tick, the way a docker child that could not start does: both log
-// routes already turn its 'error' into a message for the user and then close.
-function failedChild(err) {
+async function getLogsBefore(host, id, { before, limit }) {
+  return (
+    await get(host, cidPath(id, 'logs/history'), {
+      query: { before, limit },
+      timeoutMs: limits.slowRequestTimeoutMs,
+      needs: 'logs',
+      pool: 'logs',
+    })
+  ).body;
+}
+
+async function getLogsAfter(host, id, { after, limit }) {
+  return (
+    await get(host, cidPath(id, 'logs/history'), {
+      query: { after, limit },
+      timeoutMs: limits.slowRequestTimeoutMs,
+      needs: 'logs',
+      pool: 'logs',
+    })
+  ).body;
+}
+
+// One held log request as a child-like object: stdout carries the raw lines, stderr stays silent (the
+// agent merges both, as the UI does), 'spawn' once connected, 'error' then 'close' on failure, and
+// kill() destroys the request so the agent kills its docker child. Rationale: server.md#agent-hosts-on-the-central.
+function openLogChild(host, id, { suffix, query, lines, idleMs }) {
   const child = new EventEmitter();
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
-  child.kill = () => {};
-  setImmediate(() => {
-    child.emit('error', err);
-    child.emit('close', 1);
-  });
+  let req = null;
+  let closed = false;
+  let idleTimer = null;
+  const closeOnce = (code) => {
+    if (child.closeEmitted) return;
+    child.closeEmitted = true;
+    child.emit('close', code);
+  };
+  const finish = (err) => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(idleTimer);
+    if (err) child.emit('error', err);
+    // A clean end waits until both pipes are drained, so 'close' never beats the last bytes to the consumer.
+    let pending = 2;
+    const done = () => {
+      pending -= 1;
+      if (pending === 0) closeOnce(err ? 1 : 0);
+    };
+    child.stdout.once('end', done);
+    child.stderr.once('end', done);
+    child.stdout.end();
+    child.stderr.end();
+    const guard = setTimeout(() => closeOnce(err ? 1 : 0), 5000);
+    if (guard.unref) guard.unref();
+  };
+  child.kill = () => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(idleTimer);
+    if (req) req.destroy();
+    child.stdout.end();
+    child.stderr.end();
+    closeOnce(null);
+  };
+
+  (async () => {
+    await null; // the caller attaches its listeners first
+    try {
+      const logPath = cidPath(id, suffix);
+      const state = stateFor(host);
+      const token = secrets.getToken(host.id);
+      const meta = await ensureCompatible(host, state, token);
+      requireCapability(meta, 'logs');
+      if (closed) return;
+      const armIdle = () => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(
+          () => req && req.destroy(agentError(`agent at ${state.url.host} sent nothing for ${idleMs}ms`, { transport: true })),
+          idleMs
+        );
+      };
+      armIdle();
+      const search = query ? `?${new URLSearchParams(query)}` : '';
+      req = state.transport.request(
+        {
+          hostname: state.url.hostname.replace(/^\[|\]$/g, ''),
+          port: state.url.port,
+          path: `${API_PREFIX}${logPath}${search}`,
+          method: 'GET',
+          agent: false,
+          headers: { Authorization: `Bearer ${token}`, Accept: 'text/plain', 'User-Agent': 'OpenDockWatch-central' },
+        },
+        (res) => {
+          if (res.statusCode !== 200) {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => {
+              let body = null;
+              try {
+                body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+              } catch {
+                /* a redirect or a proxy page: keep null */
+              }
+              const redirected = res.statusCode >= 300 && res.statusCode < 400;
+              finish(
+                redirected
+                  ? agentError(`agent at ${state.url.host} answered a redirect (${res.statusCode}); redirects are never followed`)
+                  : statusError(state, suffix, res.statusCode, body)
+              );
+            });
+            return;
+          }
+          child.emit('spawn');
+          let buffer = '';
+          const push = (data) => {
+            if (!child.stdout.write(data)) {
+              res.pause();
+              child.stdout.once('drain', () => res.resume());
+            }
+          };
+          res.on('data', (chunk) => {
+            armIdle();
+            try {
+              if (!lines) return push(chunk);
+              buffer += chunk.toString('utf8');
+              const parts = buffer.split('\n');
+              buffer = parts.pop();
+              // Blank lines are the agent's heartbeat; a real line always carries its timestamp.
+              const text = parts
+                .filter((line) => line.length)
+                .map((line) => line + '\n')
+                .join('');
+              if (text) push(text);
+            } catch (err) {
+              logger.error('agent.logs.parse_failed', { host: host.id, error: err.message });
+            }
+          });
+          res.on('end', () => {
+            if (buffer.length) child.stdout.write(buffer + '\n');
+            finish();
+          });
+          res.on('error', (err) => finish(networkError(state, err)));
+          res.on('close', () => {
+            if (!res.complete) finish(agentError(`agent at ${state.url.host} closed the log connection early`, { transport: true }));
+          });
+        }
+      );
+      req.on('error', (err) => finish(err.transport ? err : networkError(state, err)));
+      req.end();
+    } catch (err) {
+      finish(err);
+    }
+  })();
   return child;
 }
 
-function streamLogs() {
-  return failedChild(unsupported('Live logs'));
+function streamLogs(host, id, { tail = 200 } = {}) {
+  return openLogChild(host, id, { suffix: 'logs', query: { tail }, lines: true, idleMs: limits.logIdleMs });
 }
-function downloadLogs() {
-  return failedChild(unsupported('Log download'));
+
+function downloadLogs(host, id, { tail = 1000 } = {}) {
+  return openLogChild(host, id, { suffix: 'logs/download', query: { tail }, lines: false, idleMs: limits.downloadIdleMs });
 }
 
 // Drops events the agent resends at the `since` boundary. Keyed on the whole line (docker's timeNano

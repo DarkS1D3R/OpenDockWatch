@@ -16,11 +16,30 @@ test('a CLI host, and no host at all, can do everything', () => {
   }
 });
 
-test('until phases 4 and 5, an agent host offers no logs or actions whatever its scope', () => {
-  assert.equal(m.AGENT_SUPPORT.logs, false);
+test('until phase 5, an agent host offers no actions whatever its scope; logs follow the scope', () => {
+  assert.equal(m.AGENT_SUPPORT.logs, true);
   assert.equal(m.AGENT_SUPPORT.actions, false);
-  assert.equal(m.hostCan(agent('admin'), 'logs'), false);
   assert.equal(m.hostCan(agent('admin'), 'actions'), false);
+  assert.equal(m.hostCan(agent('admin'), 'logs'), true);
+  assert.equal(m.hostCan(agent('logs'), 'logs'), true);
+  assert.equal(m.hostCan(agent('read'), 'logs'), false);
+});
+
+test('logs also need the agent to list them, once its capabilities are known', () => {
+  const withCaps = (scope, capabilities) => ({ id: 'edge-01', type: 'agent', agent: { scope, capabilities } });
+  assert.equal(m.hostCan(withCaps('logs', ['info', 'events']), 'logs'), false);
+  assert.equal(m.hostCan(withCaps('logs', ['info', 'logs']), 'logs'), true);
+  assert.equal(m.hostCan(withCaps('logs', null), 'logs'), true, 'unknown capabilities do not block');
+  assert.equal(m.hostCan(withCaps('admin', ['info']), 'top'), true, 'only logs is capability-gated so far');
+});
+
+test('limitNote says why: scope, too old an agent, or not supported', () => {
+  const old = { id: 'e', type: 'agent', agent: { scope: 'logs', capabilities: ['info'] } };
+  assert.match(m.limitNote(old, 'logs'), /too old/);
+  assert.match(m.limitNote(agent('read'), 'logs'), /read scope/);
+  assert.match(m.limitNote(agent('admin'), 'actions'), /not available/i);
+  assert.equal(m.limitNote(agent('logs'), 'logs'), null);
+  assert.match(m.limitNote({ id: 'e', type: 'agent', agent: { scope: 'read', capabilities: ['info'] } }, 'logs'), /read scope/);
 });
 
 test('top and unmasked inspect need the admin scope', () => {
@@ -42,7 +61,6 @@ test('an unknown scope, a missing agent and an unknown capability are all refuse
 test('once a phase flips its flag, the scope alone decides', () => {
   const saved = { ...m.AGENT_SUPPORT };
   try {
-    m.AGENT_SUPPORT.logs = true;
     m.AGENT_SUPPORT.actions = true;
     assert.equal(m.hostCan(agent('read'), 'logs'), false);
     assert.equal(m.hostCan(agent('logs'), 'logs'), true);
@@ -62,7 +80,8 @@ test('scopeAtLeast orders read < logs < admin', () => {
 
 test('limitNote explains why, and is null when allowed', () => {
   assert.equal(m.limitNote({ type: 'docker' }, 'logs'), null);
-  assert.match(m.limitNote(agent('admin'), 'logs'), /not available on agent hosts yet/i);
+  assert.match(m.limitNote(agent('admin'), 'actions'), /not available on agent hosts yet/i);
+  assert.equal(m.limitNote(agent('admin'), 'logs'), null);
   assert.match(m.limitNote(agent('read'), 'top'), /read scope/);
   assert.match(m.limitNote(agent(null), 'top'), /no known scope/);
 });

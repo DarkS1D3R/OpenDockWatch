@@ -184,7 +184,14 @@ test.describe('requests', () => {
       ['/info', '/token', '/stats']
     );
     assert.ok(requests.every((r) => r.auth === `Bearer ${TOKEN}`));
-    assert.deepEqual(agentClient.getFacts('edge-01'), { version: '2.9.6', apiVersion: 1, scope: 'admin', engine: 'docker', error: null });
+    assert.deepEqual(agentClient.getFacts('edge-01'), {
+      version: '2.9.6',
+      apiVersion: 1,
+      scope: 'admin',
+      engine: 'docker',
+      capabilities: ['info'],
+      error: null,
+    });
   });
 
   test('the version check runs once, not on every call', async () => {
@@ -494,4 +501,222 @@ test('forgetHost rejects calls still queued for a slot instead of leaving them h
   await assert.rejects(queued, { message: /was removed or changed/ });
   assert.ok(Date.now() - startedAt < 200, 'rejected promptly, not at the queue timeout');
   await running;
+});
+
+test.describe('logs', () => {
+  const LOGS_INFO = { ...INFO, capabilities: ['info', 'logs'] };
+  const textRoute =
+    (chunks, { status = 200, end = true } = {}) =>
+    (req, res) => {
+      res.writeHead(status, { 'Content-Type': 'text/plain' });
+      for (const c of chunks) res.write(c);
+      if (end) res.end();
+    };
+
+  function collect(child) {
+    const out = { text: '', events: { spawned: false, error: null } };
+    child.stdout.on('data', (chunk) => (out.text += chunk.toString()));
+    child.stderr.on('data', () => assert.fail('stderr stays silent: the agent merges both streams'));
+    child.on('spawn', () => (out.events.spawned = true));
+    child.on('error', (err) => (out.events.error = err));
+    out.closed = new Promise((resolve) => child.on('close', resolve));
+    return out;
+  }
+
+  test('streamLogs: whole lines through stdout, heartbeat blanks dropped, a split line rejoined, the query carries the tail', async () => {
+    const { host, requests } = await startAgent({
+      '/info': LOGS_INFO,
+      '/containers/abc/logs': textRoute(['2026-01-01T00:00:01Z one\n\n', '2026-01-01T00:00:02Z tw', 'o\n\n']),
+    });
+    const run = collect(agentClient.streamLogs(host, 'abc', { tail: 50 }));
+    await run.closed;
+    assert.equal(run.text, '2026-01-01T00:00:01Z one\n2026-01-01T00:00:02Z two\n');
+    assert.equal(run.events.spawned, true);
+    assert.equal(run.events.error, null);
+    assert.equal(requests.find((r) => r.path === '/containers/abc/logs').search, '?tail=50');
+  });
+
+  test('downloadLogs: bytes pass through untouched, and the first chunk arrives before the response ends', async () => {
+    let finish;
+    const { host } = await startAgent({
+      '/info': LOGS_INFO,
+      '/containers/abc/logs/download': (req, res) => {
+        res.writeHead(200);
+        res.write('2026-01-01T00:00:01Z a\n\n2026-01-01T00:00:02Z b');
+        finish = () => res.end('\n');
+      },
+    });
+    const child = agentClient.downloadLogs(host, 'abc', { tail: 'all' });
+    const run = collect(child);
+    for (let i = 0; i < 100 && !run.text; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(run.text, '2026-01-01T00:00:01Z a\n\n2026-01-01T00:00:02Z b', 'a blank line in a download is kept');
+    finish();
+    await run.closed;
+    assert.equal(run.text.endsWith('b\n'), true);
+  });
+
+  test('kill() destroys the request so the agent sees the disconnect, and closes without an error', async () => {
+    let agentSawClose = false;
+    const { host } = await startAgent({
+      '/info': LOGS_INFO,
+      '/containers/abc/logs': (req, res) => {
+        res.writeHead(200);
+        res.write('2026-01-01T00:00:01Z hello\n');
+        res.on('close', () => (agentSawClose = true));
+      },
+    });
+    const child = agentClient.streamLogs(host, 'abc');
+    const run = collect(child);
+    for (let i = 0; i < 100 && !run.text; i++) await new Promise((r) => setTimeout(r, 10));
+    child.kill();
+    await run.closed;
+    for (let i = 0; i < 100 && !agentSawClose; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(agentSawClose, true);
+    assert.equal(run.events.error, null);
+  });
+
+  test('a quiet stream survives while heartbeats arrive, and is dropped once they stop', async () => {
+    agentClient.limits.logIdleMs = 150;
+    const { host } = await startAgent({
+      '/info': LOGS_INFO,
+      '/containers/abc/logs': (req, res) => {
+        res.writeHead(200);
+        const beat = setInterval(() => res.write('\n'), 50);
+        setTimeout(() => clearInterval(beat), 400);
+        res.on('close', () => clearInterval(beat));
+      },
+    });
+    const startedAt = Date.now();
+    const run = collect(agentClient.streamLogs(host, 'abc'));
+    await run.closed;
+    assert.match(run.events.error.message, /sent nothing/);
+    assert.ok(Date.now() - startedAt >= 450, 'heartbeats kept it open past the idle limit');
+  });
+
+  test('a redirect is never followed and a refusal is reported with its reason', async () => {
+    const { host } = await startAgent({
+      '/info': LOGS_INFO,
+      '/containers/abc/logs': (req, res) => {
+        res.writeHead(302, { Location: 'http://elsewhere.invalid/' });
+        res.end();
+      },
+      '/containers/abc/logs/download': json(429, { error: 'too many log downloads (max 4)' }),
+    });
+    const redirected = collect(agentClient.streamLogs(host, 'abc'));
+    await redirected.closed;
+    assert.match(redirected.events.error.message, /redirect \(302\); redirects are never followed/);
+    const refused = collect(agentClient.downloadLogs(host, 'abc'));
+    await refused.closed;
+    assert.match(refused.events.error.message, /429.*too many log downloads/);
+    assert.equal(refused.text, '');
+  });
+
+  test('a connection cut mid-download is an error, not a short file that looks complete', async () => {
+    const { host } = await startAgent({
+      '/info': LOGS_INFO,
+      '/containers/abc/logs/download': (req, res) => {
+        res.writeHead(200);
+        res.write('2026-01-01T00:00:01Z a\n');
+        setTimeout(() => res.destroy(), 30);
+      },
+    });
+    const run = collect(agentClient.downloadLogs(host, 'abc'));
+    await run.closed;
+    assert.ok(run.events.error, 'the route is told, so it can say the download is incomplete');
+    assert.equal(run.text, '2026-01-01T00:00:01Z a\n');
+  });
+
+  test('an agent without the logs capability fails every log call cleanly, before any log request', async () => {
+    const { host, requests } = await startAgent({
+      '/containers/abc/logs': textRoute(['x\n']),
+      '/containers/abc/logs/history': json(200, {}),
+    });
+    const message = /this agent's version does not serve logs; upgrade it/;
+    const stream = collect(agentClient.streamLogs(host, 'abc'));
+    await stream.closed;
+    assert.match(stream.events.error.message, message);
+    const download = collect(agentClient.downloadLogs(host, 'abc'));
+    await download.closed;
+    assert.match(download.events.error.message, message);
+    await assert.rejects(agentClient.getLogsBefore(host, 'abc', { before: 'x', limit: 5 }), message);
+    await assert.rejects(agentClient.getLogsAfter(host, 'abc', { after: 'x', limit: 5 }), message);
+    await assert.rejects(agentClient.searchLogs(host, 'abc', { since: 'x', query: 'q', limit: 5, deadline: Date.now() + 5000 }), message);
+    assert.ok(!requests.some((r) => r.path.includes('/logs')));
+    assert.deepEqual(agentClient.getFacts('edge-01').capabilities, ['info']);
+  });
+
+  test('history and search send their parameters and return the agent’s JSON; the deadline becomes a relative budget', async () => {
+    const page = { lines: ['2026-01-01T00:00:01Z a'], more: false };
+    const found = { lines: ['2026-01-01T00:00:01Z needle'], matched: 1, timedOut: false };
+    const { host, requests } = await startAgent({
+      '/info': LOGS_INFO,
+      '/containers/abc/logs/history': json(200, page),
+      '/containers/abc/logs/search': json(200, found),
+    });
+    assert.deepEqual(await agentClient.getLogsBefore(host, 'abc', { before: '2026-01-01T00:00:02Z', limit: 20 }), page);
+    assert.deepEqual(await agentClient.getLogsAfter(host, 'abc', { after: '2026-01-01T00:00:00Z', limit: 30 }), page);
+    assert.deepEqual(
+      await agentClient.searchLogs(host, 'abc', {
+        since: '2026-01-01T00:00:00.000Z',
+        query: 'needle',
+        limit: 9,
+        deadline: Date.now() + 20_000,
+      }),
+      found
+    );
+    const searches = requests.filter((r) => r.path.endsWith('/logs/search'));
+    const params = new URLSearchParams(searches[0].search);
+    assert.equal(params.get('q'), 'needle');
+    assert.equal(params.get('limit'), '9');
+    assert.ok(Number(params.get('budgetMs')) > 15_000 && Number(params.get('budgetMs')) <= 20_000);
+    assert.deepEqual(
+      requests.filter((r) => r.path.endsWith('/logs/history')).map((r) => r.search),
+      ['?before=2026-01-01T00%3A00%3A02Z&limit=20', '?after=2026-01-01T00%3A00%3A00Z&limit=30']
+    );
+  });
+
+  test('a search whose deadline has passed answers timed out without calling the agent', async () => {
+    const { host, requests } = await startAgent({ '/info': LOGS_INFO });
+    assert.deepEqual(await agentClient.searchLogs(host, 'abc', { since: 's', query: 'q', limit: 5, deadline: Date.now() - 1 }), {
+      lines: [],
+      matched: 0,
+      timedOut: true,
+    });
+    assert.equal(requests.length, 0);
+  });
+
+  test('saturated log queries never delay the poll’s calls, and forgetHost rejects their waiters', async () => {
+    agentClient.limits.maxLogConcurrent = 2;
+    agentClient.limits.maxQueueWaitMs = 60_000;
+    const { host } = await startAgent({
+      '/info': LOGS_INFO,
+      '/containers/abc/logs/history': () => {},
+      '/containers': json(200, []),
+    });
+    const slow = [0, 1, 2, 3].map(() => agentClient.getLogsBefore(host, 'abc', { before: 'x', limit: 1 }).catch((err) => err));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const startedAt = Date.now();
+    assert.deepEqual(await agentClient.listContainers(host), []);
+    assert.ok(Date.now() - startedAt < 500, 'the poll did not wait behind the log queries');
+    agentClient.forgetHost('edge-01');
+    const results = await Promise.all(slow.slice(2));
+    assert.match(results[0].message, /was removed or changed/);
+    assert.match(results[1].message, /was removed or changed/);
+  });
+
+  test('an invalid container id is refused before any request', async () => {
+    const { host, requests } = await startAgent({ '/info': LOGS_INFO });
+    await assert.rejects(agentClient.getLogsBefore(host, '-rf', { before: 'x', limit: 1 }), /invalid container id/);
+    const run = collect(agentClient.streamLogs(host, '../x'));
+    await run.closed;
+    assert.match(run.events.error.message, /invalid container id/);
+    assert.equal(requests.length, 0);
+  });
+
+  test('the token is never in an error message', async () => {
+    const { host } = await startAgent({ '/info': LOGS_INFO, '/containers/abc/logs': json(401, { error: 'no' }) });
+    const run = collect(agentClient.streamLogs(host, 'abc'));
+    await run.closed;
+    assert.ok(!run.events.error.message.includes(TOKEN));
+  });
 });

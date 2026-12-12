@@ -10,7 +10,7 @@ Rules for changing `server/**`. Each rule below is a must-keep, and most are tes
 - `docker.js`: every docker CLI call (`execFile`/`spawn`, `-H <dockerHost>` per host via `hostArgs()`), plus the exported pure parsers.
 - Background jobs: `eventWatcher.js` (`docker events`), `metricsCollector.js` (5s poll plus the derived-interval disk poll), `statsWatcher.js` (`docker stats` stream). The first two share their lifecycle code through `restartingWatcher.js`.
 - `alerts.js`: the rule engine and webhook delivery. `db.js`: one better-sqlite3 database. `auth.js`: sessions and the admin/viewer roles. `apiTokens.js`: bearer tokens for the agent API. `watchdog.js`: stall detection and self-exit. `logger.js`: all log output.
-- Feature modules: `uptime.js`, `overview.js`, `inventory.js`, `imageUpdates.js`/`registry.js`/`imageRef.js`, `composeGroup.js`/`composeScripts.js`, `prometheus.js`, `sse.js`, `hosts.js`, `views.js`. Agent hosts: `agentClient.js`, `secrets.js`. Agent API support: `agentHost.js` (which host is served), `agentEvents.js` (the `/events` stream), `slowCache.js`.
+- Feature modules: `uptime.js`, `overview.js`, `inventory.js`, `imageUpdates.js`/`registry.js`/`imageRef.js`, `composeGroup.js`/`composeScripts.js`, `prometheus.js`, `sse.js`, `hosts.js`, `views.js`. Agent hosts: `agentClient.js`, `secrets.js`. Agent API support: `agentHost.js` (which host is served), `agentEvents.js` (the `/events` stream), `agentLogs.js` (held log streams and downloads), `slowCache.js`. `logQueries.js`: log paging and search shared by the UI routes and the agent.
 
 ## Staying responsive (the core constraint)
 
@@ -40,6 +40,7 @@ Rules for changing `server/**`. Each rule below is a must-keep, and most are tes
 - Agent tokens live only in `config/secrets.json` (AES-256-GCM under `SECRETS_KEY`), never in `hosts.json`, a response, a log line or an error message. Host routes answer through `publicHost(s)`. A missing or wrong key fails agent hosts only ([why](../docs/architecture/server.md#agent-host-tokens)).
 - A stored agent token is only ever sent to the address it was saved for: a changed address (edit or draft test) needs the token typed again.
 - `agentClient` returns what `docker.js` returns, never follows a redirect, and bounds every call in time, size and per-host concurrency ([why](../docs/architecture/server.md#agent-hosts-on-the-central)). An agent host has no `dockerHost`: never read that as "local" (use `hosts.isAgentHost`).
+- A log stream's docker child is killed on client disconnect, on docker exit and on shutdown, and a stream is never ended by silence alone (the agent heartbeats; see [why](../docs/architecture/server.md#agent-api)).
 - `/metrics` returns 404 when `METRICS_TOKEN` is unset, and compares tokens with `timingSafeEqual`.
 
 ## Database (`db.js`)

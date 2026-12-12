@@ -602,3 +602,195 @@ test('the agent host list never carries a token even if hosts.json has a stray t
   const res = await adminSession.get('/api/settings/hosts');
   assert.ok(!JSON.stringify(res.body).includes('odw_leaked'));
 });
+
+test.describe('logs through an agent host, end to end', () => {
+  const { getOpenLogStreams } = require('../server/routes/containers');
+  const central = () => ({ id: 'edge-11', name: 'Edge 11', type: 'agent', agentUrl, edges: [] });
+  let readToken;
+  let cookie;
+
+  // The UI routes resolve the host through hosts.js's own cache, which a loadHosts stub cannot reach.
+  const savedHosts = [{ id: 'edge-local', name: 'Edge Local', dockerHost: null, edges: [] }];
+  test.before(async () => {
+    hosts.saveHosts([...savedHosts, central()]);
+    require('../server/secrets').setToken('edge-11', token);
+    readToken = db.createApiToken({ name: 'central-ro', scope: 'read' }).token;
+    const login = await request(app).post('/login').send({ username: 'host-test-admin', password: 'host-test-admin-pw' });
+    cookie = login.headers['set-cookie'].map((c) => c.split(';')[0]).join('; ');
+  });
+  test.beforeEach((t) => {
+    agentClient.forgetHost('edge-11');
+    t.mock.method(docker, 'listContainers', async () => fixtures.containers);
+    t.mock.method(docker, 'iconHintFor', () => null);
+    t.mock.method(metricsCollector, 'getSnapshot', () => null);
+  });
+  test.after(() => {
+    hosts.saveHosts(savedHosts);
+    agentClient.forgetHost('edge-11');
+  });
+
+  // A stand-in for the agent's `docker logs` child: stdout/stderr emitters, kill(), and 'close'.
+  function agentChild(t, fn) {
+    const children = [];
+    t.mock.method(docker, fn, () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.killed = false;
+      child.kill = () => {
+        child.killed = true;
+      };
+      children.push(child);
+      return child;
+    });
+    return children;
+  }
+  const until = async (cond) => {
+    for (let i = 0; i < 300 && !cond(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(cond(), 'condition not met in time');
+  };
+  function browser(urlPath) {
+    return new Promise((resolve) => {
+      const out = { text: '', ended: false };
+      const req = http.get(`${agentUrl}${urlPath}`, { headers: { Cookie: cookie } }, (res) => {
+        out.status = res.statusCode;
+        out.headers = res.headers;
+        res.setEncoding('utf8');
+        res.on('data', (d) => (out.text += d));
+        res.on('end', () => (out.ended = true));
+        res.on('close', () => (out.ended = true));
+        resolve(out);
+      });
+      out.close = () => req.destroy();
+      req.on('error', () => {});
+    });
+  }
+
+  test('a stream flows through, and kill() on the central closes the agent’s docker child', async (t) => {
+    const children = agentChild(t, 'streamLogs');
+    const child = hostDriver.streamLogs(central(), 'abc123def456', { tail: 20 });
+    let text = '';
+    child.stdout.on('data', (c) => (text += c));
+    const spawned = new Promise((resolve) => child.on('spawn', resolve));
+    await spawned;
+    await until(() => children.length === 1);
+    children[0].stdout.emit('data', Buffer.from('2026-01-01T00:00:01Z hello\n'));
+    children[0].stderr.emit('data', Buffer.from('2026-01-01T00:00:02Z oops\n'));
+    await until(() => text.includes('oops'));
+    assert.equal(text, '2026-01-01T00:00:01Z hello\n2026-01-01T00:00:02Z oops\n');
+    const closed = new Promise((resolve) => child.on('close', resolve));
+    child.kill();
+    await closed;
+    await until(() => children[0].killed);
+  });
+
+  test('the Logs route on the central re-emits an agent stream as SSE and counts it in openLogStreams', async (t) => {
+    const children = agentChild(t, 'streamLogs');
+    const before = getOpenLogStreams();
+    const page = await browser('/api/hosts/edge-11/containers/abc123def456/logs?tail=10');
+    assert.equal(page.status, 200);
+    assert.match(page.headers['content-type'], /text\/event-stream/);
+    await until(() => children.length === 1);
+    assert.equal(getOpenLogStreams(), before + 1);
+    children[0].stdout.emit('data', Buffer.from('2026-01-01T00:00:01Z hello\n'));
+    await until(() => page.text.includes('hello'));
+    assert.match(page.text, /data: 2026-01-01T00:00:01Z hello\n\n/);
+    page.close();
+    await until(() => getOpenLogStreams() === before);
+    await until(() => children[0].killed);
+  });
+
+  test('the agent ending the stream ends the pane’s stream, and a failure reaches the pane as the usual text', async (t) => {
+    const children = agentChild(t, 'streamLogs');
+    const page = await browser('/api/hosts/edge-11/containers/abc123def456/logs');
+    await until(() => children.length === 1);
+    children[0].emit('close', 0);
+    await until(() => page.ended);
+    await until(() => getOpenLogStreams() === 0);
+
+    agentClient.forgetHost('edge-11');
+    require('../server/secrets').setToken('edge-11', 'odw_not-the-right-token');
+    const refused = await browser('/api/hosts/edge-11/containers/abc123def456/logs');
+    await until(() => refused.ended);
+    assert.match(refused.text, /data: \[opendockwatch\] failed to stream logs: .*rejected the token \(401\)/);
+    require('../server/secrets').setToken('edge-11', token);
+  });
+
+  test('history pages both ways and a compose search merges across containers, through the UI routes', async (t) => {
+    const page = { lines: ['2026-01-01T00:00:01.000000000Z a'], more: true };
+    t.mock.method(docker, 'getLogsBefore', async () => page);
+    t.mock.method(docker, 'getLogsAfter', async () => ({ lines: [], more: false }));
+    const found = { lines: ['2026-01-01T00:00:05.000000000Z needle here'], matched: 4, timedOut: false };
+    const search = t.mock.method(docker, 'searchLogs', async () => found);
+    const lines = [];
+    t.mock.method(require('../server/logger'), 'info', (event, fields) => lines.push({ event, fields }));
+
+    const older = await adminSession.get('/api/hosts/edge-11/containers/abc123def456/logs/history?before=2026-01-01T00:00:09Z&limit=5');
+    assert.deepEqual(older.body, page);
+    const newer = await adminSession.get('/api/hosts/edge-11/containers/abc123def456/logs/history?after=2026-01-01T00:00:00Z');
+    assert.deepEqual(newer.body, { lines: [], more: false });
+
+    const res = await adminSession.get('/api/hosts/edge-11/compose/shop/logs/search?q=needle&sinceMinutes=10');
+    assert.equal(res.status, 200);
+    assert.equal(res.body.searched, 1);
+    assert.equal(res.body.matched, 4);
+    assert.equal(res.body.matches[0].containerName, 'web');
+    assert.equal(res.body.matches[0].line, found.lines[0]);
+    const call = search.mock.calls[0].arguments;
+    assert.equal(call[2].query, 'needle');
+    assert.ok(!JSON.stringify(lines).includes('needle'), 'the query is logged on neither side');
+  });
+
+  test('a download streams through before docker has finished, and a docker failure shows in the file as it does locally', async (t) => {
+    const children = agentChild(t, 'downloadLogs');
+    // The route sends its headers with the first byte, so the browser only answers once docker has printed.
+    const pending = browser('/api/hosts/edge-11/containers/abc123def456/logs/download?tail=7');
+    await until(() => children.length === 1);
+    children[0].stdout.emit('data', Buffer.from('2026-01-01T00:00:01Z first\n'));
+    const d = await pending;
+    assert.equal(d.status, 200);
+    assert.match(d.headers['content-disposition'], /edge-11-abc123def456-logs\.txt/);
+    await until(() => d.text.includes('first'));
+    assert.equal(d.ended, false, 'the first line arrived while the agent was still reading');
+    children[0].stdout.emit('data', Buffer.from('2026-01-01T00:00:02Z second\n'));
+    children[0].emit('close', 0);
+    await until(() => d.ended);
+    assert.equal(d.text, '2026-01-01T00:00:01Z first\n2026-01-01T00:00:02Z second\n');
+  });
+
+  test('a read token fails every log call cleanly, with the scope as the reason', async () => {
+    require('../server/secrets').setToken('edge-11', readToken);
+    agentClient.forgetHost('edge-11');
+    try {
+      const child = hostDriver.streamLogs(central(), 'abc123def456', {});
+      const error = await new Promise((resolve) => child.on('error', resolve));
+      assert.match(error.message, /\(403\).*scope is too low/);
+      await assert.rejects(
+        hostDriver.getLogsBefore(central(), 'abc123def456', { before: '2026-01-01T00:00:00Z', limit: 5 }),
+        /scope is too low/
+      );
+      await assert.rejects(
+        hostDriver.searchLogs(central(), 'abc123def456', {
+          since: '2026-01-01T00:00:00.000Z',
+          query: 'x',
+          limit: 5,
+          deadline: Date.now() + 5000,
+        }),
+        /scope is too low/
+      );
+      const download = await browser('/api/hosts/edge-11/containers/abc123def456/logs/download');
+      await until(() => download.ended);
+      assert.match(download.text, /\[opendockwatch\] failed to fetch logs: .*scope is too low/);
+    } finally {
+      require('../server/secrets').setToken('edge-11', token);
+      agentClient.forgetHost('edge-11');
+    }
+  });
+
+  test('/api/hosts carries the agent’s capabilities so the UI can tell an old agent', async () => {
+    await hostDriver.getContainerStatus(central(), 'abc123def456'); // any call: learns the facts
+    const res = await adminSession.get('/api/hosts');
+    const row = res.body.find((h) => h.id === 'edge-11');
+    assert.ok(row.agent.capabilities.includes('logs'));
+  });
+});

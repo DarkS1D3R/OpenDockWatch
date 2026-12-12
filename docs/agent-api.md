@@ -4,11 +4,11 @@ An OpenDockWatch instance with `AGENT_ENABLED=true` serves a small read API unde
 
 Every endpoint is the remote form of one function the server already uses to talk to a daemon. **Each one returns the same shape as the function of that name in `server/docker.js`**, so a client can hand the result to code written for a local host without translating it. Names, types and nesting are unchanged. Where an endpoint differs, this page says so.
 
-A central OpenDockWatch consumes this API through `server/agentClient.js`: add the agent in Settings > Hosts as an OpenDockWatch agent (address, port, HTTPS, token) and give the central a `SECRETS_KEY` ([how](../.env.example)). The client refuses any `apiVersion` other than 1, sends one `/events` request per host and resumes it with `since`, and asks again while `/inventory/df` or `/networks` answer `202`. Logs and actions are not used yet.
+A central OpenDockWatch consumes this API through `server/agentClient.js`: add the agent in Settings > Hosts as an OpenDockWatch agent (address, port, HTTPS, token) and give the central a `SECRETS_KEY` ([how](../.env.example)). The client refuses any `apiVersion` other than 1, sends one `/events` request per host and resumes it with `since`, and asks again while `/inventory/df` or `/networks` answer `202`. It reads logs through the `logs` endpoints below; actions are not used yet.
 
 ## Authentication
 
-`Authorization: Bearer odw_...` on every request. Create tokens in Settings > API tokens, or with `npm run create-token -- --name central --scope read`. Scopes are cumulative: `read` < `logs` < `admin`. A missing, malformed, unknown or revoked token is a `401`; a token whose scope is too low is a `403`. Ten failed (401) attempts from one address in 15 minutes block that address with `429`. The session cookie is never read.
+`Authorization: Bearer odw_...` on every request. Create tokens in Settings > API tokens, or with `npm run create-token -- --name central --scope read`. Scopes are cumulative: `read` < `logs` < `admin`. The log endpoints need `logs` or above. A missing, malformed, unknown or revoked token is a `401`; a token whose scope is too low is a `403`. Ten failed (401) attempts from one address in 15 minutes block that address with `429`. The session cookie is never read.
 
 ## Which host is served
 
@@ -27,27 +27,32 @@ A failed call answers `{ "error": "<message>" }`: `400` for a bad parameter, `40
 
 "Snapshot" means the agent's own collector, which polls every 5 seconds. Where an endpoint can use it, it does, so a request costs no docker call and is at most about 10 seconds old.
 
-| Endpoint                             | Scope | Query                 | Same shape as                                                             |
-| ------------------------------------ | ----- | --------------------- | ------------------------------------------------------------------------- |
-| `GET /token`                         | read  |                       | `{ name, scope }` of the calling token                                    |
-| `GET /info`                          | read  |                       | see below                                                                 |
-| `GET /check`                         | read  |                       | `{ reachable }`, from `docker.checkHost` (a boolean)                      |
-| `GET /containers`                    | read  | `fresh=1`             | `docker.listContainers`, plus `iconHint` per row                          |
-| `GET /stats`                         | read  |                       | `docker.getStats`                                                         |
-| `GET /host-info`                     | read  |                       | `docker.getHostInfo`                                                      |
-| `GET /disk-usage`                    | read  |                       | `{ rows, error }`: `rows` is `docker.getDiskUsage`, `error` a string/null |
-| `GET /disk-usage/images`             | read  |                       | `docker.getDiskUsageImages`                                               |
-| `GET /inventory/df`                  | read  |                       | `docker.getInventoryDf`, or `202 { refreshing: true }` (see below)        |
-| `GET /networks`                      | read  |                       | `docker.getNetworks`, or `202 { refreshing: true }`                       |
-| `GET /topology-meta`                 | read  |                       | `docker.getTopologyMeta`, built from the agent's own containers           |
-| `GET /topology`                      | read  |                       | `docker.getTopology`                                                      |
-| `GET /images`                        | read  | `ids=a,b,c` (max 500) | `docker.getContainerImages`, as an object (see below)                     |
-| `GET /repo-digests`                  | read  | `ids=a,b,c` (max 500) | `docker.getImageRepoDigests`, as an object                                |
-| `GET /containers/:id/inspect`        | read  |                       | `docker.getContainerInspect`, masked unless the token is `admin`          |
-| `GET /containers/:id/status`         | read  |                       | `docker.getContainerStatus` (a string, or `null`)                         |
-| `GET /containers/:id/restart-policy` | read  |                       | `docker.getRestartPolicy` (a string, or `null`)                           |
-| `GET /containers/:id/top`            | admin |                       | `docker.getContainerTop`; `409` when the container is not running         |
-| `GET /events`                        | read  | `since=<unix ms>`     | the raw lines of `docker events --format '{{json .}}'` (see below)        |
+| Endpoint                             | Scope | Query                             | Same shape as                                                             |
+| ------------------------------------ | ----- | --------------------------------- | ------------------------------------------------------------------------- |
+| `GET /token`                         | read  |                                   | `{ name, scope }` of the calling token                                    |
+| `GET /info`                          | read  |                                   | see below                                                                 |
+| `GET /check`                         | read  |                                   | `{ reachable }`, from `docker.checkHost` (a boolean)                      |
+| `GET /containers`                    | read  | `fresh=1`                         | `docker.listContainers`, plus `iconHint` per row                          |
+| `GET /stats`                         | read  |                                   | `docker.getStats`                                                         |
+| `GET /host-info`                     | read  |                                   | `docker.getHostInfo`                                                      |
+| `GET /disk-usage`                    | read  |                                   | `{ rows, error }`: `rows` is `docker.getDiskUsage`, `error` a string/null |
+| `GET /disk-usage/images`             | read  |                                   | `docker.getDiskUsageImages`                                               |
+| `GET /inventory/df`                  | read  |                                   | `docker.getInventoryDf`, or `202 { refreshing: true }` (see below)        |
+| `GET /networks`                      | read  |                                   | `docker.getNetworks`, or `202 { refreshing: true }`                       |
+| `GET /topology-meta`                 | read  |                                   | `docker.getTopologyMeta`, built from the agent's own containers           |
+| `GET /topology`                      | read  |                                   | `docker.getTopology`                                                      |
+| `GET /images`                        | read  | `ids=a,b,c` (max 500)             | `docker.getContainerImages`, as an object (see below)                     |
+| `GET /repo-digests`                  | read  | `ids=a,b,c` (max 500)             | `docker.getImageRepoDigests`, as an object                                |
+| `GET /containers/:id/inspect`        | read  |                                   | `docker.getContainerInspect`, masked unless the token is `admin`          |
+| `GET /containers/:id/status`         | read  |                                   | `docker.getContainerStatus` (a string, or `null`)                         |
+| `GET /containers/:id/restart-policy` | read  |                                   | `docker.getRestartPolicy` (a string, or `null`)                           |
+| `GET /containers/:id/top`            | admin |                                   | `docker.getContainerTop`; `409` when the container is not running         |
+| `GET /events`                        | read  | `since=<unix ms>`                 | the raw lines of `docker events --format '{{json .}}'` (see below)        |
+| `GET /containers/:id/logs`           | logs  | `tail`                            | the lines of `docker logs -f --timestamps` (see Logs)                     |
+| `GET /containers/:id/logs/download`  | logs  | `tail`                            | the lines of `docker logs --timestamps` (see Logs)                        |
+| `GET /containers/:id/logs/history`   | logs  | `before` or `after`, `limit`      | `docker.getLogsBefore` / `getLogsAfter`: `{ lines, more }`                |
+| `GET /containers/:id/logs/search`    | logs  | `q`, `since`, `limit`, `budgetMs` | `docker.searchLogs`: `{ lines, matched, timedOut }`                       |
+| `GET /compose/:project/logs/search`  | logs  | `q`, `sinceMinutes`, `limit`      | the dashboard's compose search answer (see Logs)                          |
 
 `top` needs `admin`, not `read`: a process's command line is where passwords and tokens end up, and the dashboard's own top route is admin-only for the same reason. Inspect with a non-admin token has environment values and the healthcheck command masked, exactly as a viewer's does.
 
@@ -69,7 +74,8 @@ A failed call answers `{ "error": "<message>" }`: `400` for a bad parameter, `40
     "images",
     "inspect",
     "top",
-    "events"
+    "events",
+    "logs"
   ],
   "host": { "id": "local", "name": "Edge 01" },
   "engine": "docker",
@@ -97,3 +103,13 @@ A held-open response with `Content-Type: application/x-ndjson`: one line per eve
 - **`since`** (unix milliseconds) is passed to docker as `--since`, so a client that reconnects with the time of the last event it saw misses nothing. Events at the boundary may be sent again; deduplicate on `timeNano` and the actor.
 - **Podman health.** Podman does not report health changes in its event stream, so the agent works them out itself. Each one is written into the stream as a docker-shaped line (`Type`, `Action` such as `health_status: unhealthy`, `Actor`, `time`, `timeNano`) with an extra `"synthesized": "podman-health"` field. These are live only: they are not replayed by `since`.
 - At most 4 streams are open at once. A fifth from a token that already holds one replaces that token's oldest stream, so a central that dropped off without closing its connection can always reconnect; a fifth from any other token gets `429`. The agent stops the underlying docker process when the client disconnects, when docker exits, and when the agent shuts down. When the stream ends from the agent's side, reconnect with `since`.
+
+### Logs
+
+Scope `logs` or `admin`; a `read` token gets `403` on all five. The parameters and guards are the dashboard's own: `tail` is a positive number or `all` (default 200 for a stream, 5000 for a download), history takes exactly one of `before` or `after` (a docker log timestamp) and a `limit` up to 20000, a container id that could be read as a flag is a `400`.
+
+- **`/logs` and `/logs/download`** answer `text/plain`: the raw lines, each ending in `\n`, with stdout and stderr merged (the dashboard shows them merged too, so nothing is lost by it). Lines are whole; a trailing partial line is sent when docker exits. A blank line on `/logs` is a heartbeat every 30 seconds and must be skipped; a real line always starts with its timestamp. When docker cannot start or fails, the reason arrives as a last line `[opendockwatch] failed to stream logs: ...` and the response ends. A stream ends when docker does (a removed container), and the client reconnects.
+- **Caps.** At most 32 streams are held at once. At the cap a further stream gets `429` ("too many open log streams") whichever token asks; nothing is evicted. At most 4 downloads run at once, and a fifth gets `429`. The agent kills the docker process when the client disconnects, when docker exits, and when the agent shuts down.
+- **`/logs/history`** returns `{ lines, more }`; **`/containers/:id/logs/search`** returns `{ lines, matched, timedOut }` for one container. `since` is an ISO UTC timestamp and `budgetMs` (at most 30000) how long the scan may run, a length of time because the caller's clock is not the agent's.
+- **`/compose/:project/logs/search`** is the dashboard route's whole answer (`project`, `query`, `sinceMinutes`, `searched`, `matches`, `matched`, `truncated`, `failed`, `timedOut`), an unknown project is `404`, and at most two searches run at once on the agent (`429` beyond). A central uses the per-container form, because its own route already fans out over the project.
+- The agent logs `logs.download` and `logs.search` with the token name, never the search query.

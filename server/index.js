@@ -31,6 +31,7 @@ const activityRoutes = require('./routes/activity');
 const apiTokenRoutes = require('./routes/apiTokens');
 const agentRoutes = require('./routes/agent');
 const agentEvents = require('./agentEvents');
+const agentLogs = require('./agentLogs');
 const { version: appVersion } = require('../package.json');
 
 const app = express();
@@ -152,6 +153,7 @@ const SLOW_ROUTE_OVERRIDES = [
   { re: /\/containers\/[^/]+\/(start|stop|restart)$/, ms: CONTAINER_ACTION_TIMEOUT_MS },
   { re: /\/disk-usage(\/images)?$/, ms: DISK_USAGE_TIMEOUT_MS },
   { re: /^\/api\/agent\/v1\/(inventory\/df|networks)$/, ms: REQUEST_TIMEOUT_MS },
+  { re: /^\/api\/agent\/v1\/containers\/[^/]+\/logs\/search$/, ms: REQUEST_TIMEOUT_MS },
 ];
 
 function slowThresholdFor(path) {
@@ -467,6 +469,7 @@ if (require.main === module) {
     imageUpdates.stop();
     eventWatcher.stop();
     agentEvents.closeAll();
+    agentLogs.closeAll();
     alerts.stop();
 
     const startedAt = Date.now();
