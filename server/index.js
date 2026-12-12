@@ -37,6 +37,19 @@ const { version: appVersion } = require('../package.json');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// AGENT_PORT moves the agent API to its own plain-HTTP listener (docs/architecture/server.md#agent-port).
+// A bad value throws, so a typo can never silently leave the agent on the UI port.
+function parseAgentListener(env) {
+  if (env.AGENT_ENABLED !== 'true' || !env.AGENT_PORT) return null;
+  const raw = String(env.AGENT_PORT).trim();
+  const port = Number(raw);
+  if (!/^\d{1,5}$/.test(raw) || port < 1 || port > 65535)
+    throw new Error(`AGENT_PORT must be a whole number from 1 to 65535 (got "${raw}")`);
+  if (port === Number(PORT)) throw new Error('AGENT_PORT must differ from PORT; leave it unset to serve the agent API on the main port');
+  return { port, bind: env.AGENT_BIND || undefined };
+}
+const agentListener = parseAgentListener(process.env);
+
 const watchdog = createWatchdog({
   getLastPollCompletedTs: metricsCollector.getLastPollCompletedTs,
   getHostCount: metricsCollector.getHostCount,
@@ -163,7 +176,7 @@ function slowThresholdFor(path) {
   return override ? override.ms : SLOW_REQUEST_MS;
 }
 
-app.use((req, res, next) => {
+function logSlowRequests(req, res, next) {
   // SSE routes are held open by design (see the connection-budget section of docs/architecture/server.md) - logging
   // one every time a log/event stream finally closes after minutes or hours would be noise, not
   // signal, and those already get their own open/close pair with heldSec.
@@ -177,7 +190,8 @@ app.use((req, res, next) => {
     }
   });
   next();
-});
+}
+app.use(logSlowRequests);
 
 app.use(express.json());
 app.use(
@@ -305,7 +319,7 @@ app.post('/login', loginLimiter, async (req, res) => {
 // Backs the Dockerfile's HEALTHCHECK - reachable with no credentials, deliberately narrow: a
 // trivial sqlite round-trip, not a docker CLI call. Only local sqlite gates health; a remote SSH
 // host being unreachable shouldn't restart the whole app and take down every other host's monitoring.
-app.get('/healthz', (req, res) => {
+function healthz(req, res) {
   try {
     db.ping();
   } catch (err) {
@@ -320,7 +334,8 @@ app.get('/healthz', (req, res) => {
     return res.status(503).type('text/plain').send(`unhealthy: ${health.reason}`);
   }
   res.type('text/plain').send('ok');
-});
+}
+app.get('/healthz', healthz);
 
 // Compares equal-length strings in constant time; a length mismatch is answered without one,
 // which leaks only the token's length. Plain !== leaks a prefix match through its return time,
@@ -367,7 +382,17 @@ api.use(apiTokenRoutes);
 
 // The agent API is bearer-only, so it is mounted before the session-guarded '/api' below and never
 // passes through requireAuth. Off unless AGENT_ENABLED=true (docs/architecture/server.md#api-tokens).
-if (process.env.AGENT_ENABLED === 'true') {
+// A separate AGENT_PORT moves it to its own listener (agentApp below) and it is not served here at all.
+let agentApp = null;
+if (agentListener) {
+  agentApp = express();
+  if (process.env.TRUST_PROXY === 'true') agentApp.set('trust proxy', 1);
+  agentApp.use(logSlowRequests, express.json());
+  agentApp.get('/healthz', healthz);
+  agentApp.use('/api/agent/v1', requestTimeout(REQUEST_TIMEOUT_MS), agentRoutes);
+  agentApp.use((req, res) => res.status(404).json({ error: 'not found' }));
+  app.use('/api/agent', (req, res) => res.status(404).json({ error: 'the agent API is served on its own port (AGENT_PORT)' }));
+} else if (process.env.AGENT_ENABLED === 'true') {
   app.use('/api/agent/v1', requestTimeout(REQUEST_TIMEOUT_MS), agentRoutes);
 } else {
   // Answered here rather than left to fall into '/api', whose requireAuth would say 401 and
@@ -419,9 +444,12 @@ if (require.main === module) {
   // Node defaults to 300s here - five minutes of a held connection slot for a request that's
   // never answering (see requestTimeout above). This is the socket-level backstop for anything
   // middleware doesn't cover; keepAliveTimeout stays under it so idle sockets get recycled.
-  server.requestTimeout = REQUEST_TIMEOUT_MS + 10_000;
-  server.headersTimeout = 30_000;
-  server.keepAliveTimeout = 20_000;
+  const tuneServer = (srv) => {
+    srv.requestTimeout = REQUEST_TIMEOUT_MS + 10_000;
+    srv.headersTimeout = 30_000;
+    srv.keepAliveTimeout = 20_000;
+  };
+  tuneServer(server);
 
   // Nothing here reaches Express, so no middleware above (request.slow included) can ever see it -
   // a malformed request, or a client that stalls mid-headers, is otherwise destroyed by Node with
@@ -429,7 +457,7 @@ if (require.main === module) {
   // stays quiet; anything else is the interesting one, e.g. a corrupt request line from a proxy.
   //
   // See clientErrorStatus for why the response isn't a flat 400.
-  server.on('clientError', (err, socket) => {
+  const onClientError = (err, socket) => {
     if (err.code !== 'ECONNRESET') {
       logger.warn('http.client_error', { code: err.code, message: err.message });
     }
@@ -438,7 +466,21 @@ if (require.main === module) {
     // or corrupts a partly-written one.
     if (!socket.writable || socket.bytesWritten > 0) return socket.destroy();
     socket.end(`HTTP/1.1 ${clientErrorStatus(err.code)}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-  });
+  };
+  server.on('clientError', onClientError);
+
+  let agentServer = null;
+  if (agentApp) {
+    agentServer = agentApp.listen(agentListener.port, agentListener.bind, () => {
+      logger.info('app.agent_listener.started', { port: agentListener.port, bind: agentListener.bind || 'all interfaces' });
+    });
+    tuneServer(agentServer);
+    agentServer.on('clientError', onClientError);
+    agentServer.on('error', (err) => {
+      logger.error('app.agent_listener.failed', { port: agentListener.port, error: err.message });
+      process.exit(1);
+    });
+  }
 
   // There is deliberately no server.on('timeout') listener and no server.timeout. It defaults to 0
   // (disabled) in Node >= 13, so a listener alone can never fire - and merely attaching one
@@ -490,7 +532,13 @@ if (require.main === module) {
 
     // server.close() waits for open connections to end, but log/event SSE streams
     // are intentionally long-lived - don't let them block shutdown indefinitely.
-    server.close(() => finish('drained'));
+    let pendingListeners = agentServer ? 2 : 1;
+    const listenerClosed = () => {
+      pendingListeners -= 1;
+      if (pendingListeners === 0) finish('drained');
+    };
+    server.close(listenerClosed);
+    if (agentServer) agentServer.close(listenerClosed);
     setTimeout(() => finish('timeout'), 5000);
   };
 
@@ -498,4 +546,4 @@ if (require.main === module) {
   process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-module.exports = { app, api, requestTimeout, requireHost, clientErrorStatus, slowThresholdFor };
+module.exports = { app, agentApp, parseAgentListener, api, requestTimeout, requireHost, clientErrorStatus, slowThresholdFor };

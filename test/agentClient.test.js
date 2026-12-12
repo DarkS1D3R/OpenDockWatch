@@ -57,7 +57,7 @@ async function startAgent(routes = {}) {
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   servers.push(server);
-  const host = { id: 'edge-01', type: 'agent', agentUrl: `http://127.0.0.1:${server.address().port}`, edges: [] };
+  const host = { id: 'edge-01', type: 'agent', allowInsecure: true, agentUrl: `http://127.0.0.1:${server.address().port}`, edges: [] };
   return { host, requests, server };
 }
 
@@ -169,9 +169,12 @@ test.describe('version check and errors', () => {
   });
 
   test('a bad agentUrl in hosts.json fails clearly instead of connecting', async () => {
-    await assert.rejects(agentClient.getStats({ id: 'edge-01', type: 'agent', agentUrl: 'http://user:pw@example.com' }), {
-      code: 'EAGENTURL',
-    });
+    await assert.rejects(
+      agentClient.getStats({ id: 'edge-01', type: 'agent', allowInsecure: true, agentUrl: 'http://user:pw@example.com' }),
+      {
+        code: 'EAGENTURL',
+      }
+    );
   });
 });
 

@@ -2,7 +2,17 @@
 export const DEFAULT_AGENT_PORT = 3000;
 
 export function emptyHostDraft() {
-  return { type: 'docker', id: '', name: '', dockerHost: '', address: '', port: DEFAULT_AGENT_PORT, https: false, token: '' };
+  return {
+    type: 'docker',
+    id: '',
+    name: '',
+    dockerHost: '',
+    address: '',
+    port: DEFAULT_AGENT_PORT,
+    https: false,
+    allowInsecure: false,
+    token: '',
+  };
 }
 
 // Splits a saved agentUrl back into the form's address, port and HTTPS fields.
@@ -28,11 +38,20 @@ export function agentBody(draft) {
     port: Number(draft.port) || DEFAULT_AGENT_PORT,
     https: !!draft.https,
   };
+  body.allowInsecure = !draft.https && !!draft.allowInsecure;
   if (draft.id) body.id = draft.id;
   if (draft.name) body.name = draft.name;
   if (draft.token) body.token = draft.token;
   return body;
 }
+
+// Plain HTTP needs the explicit opt-in before the form may save or test.
+export function insecureBlocked(draft) {
+  return !draft.https && !draft.allowInsecure;
+}
+
+// The tooltip of the "Plain HTTP" marker on a host row.
+export const INSECURE_TITLE = 'Plain HTTP: the API token travels unencrypted. Use only on a trusted network.';
 
 // "Connected. Agent 1.4.0, Docker, token scope admin." for a successful test.
 export function agentTestMessage(result) {

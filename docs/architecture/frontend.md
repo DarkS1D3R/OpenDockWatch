@@ -236,11 +236,11 @@ The scope comes from the `agent` facts that `GET /api/hosts` carries per host. T
 
 ## Agent hosts in Settings
 
-**The Hosts tab's form is one component with a type switch (`lib/hostForm.js` holds the pure parts).** Docker CLI hosts keep their single `dockerHost` field. An agent host takes address, port (default 3000), HTTPS and a token, sent as separate fields so the server builds and validates the URL. The token input is write-only: an edit shows "token set" and a Replace button, and a blank token is left out of the request so the stored one stays. The type switch is disabled on edit because the server refuses a type change.
+**The Hosts tab's form is one component with a type switch (`lib/hostForm.js` holds the pure parts).** Docker CLI hosts keep their single `dockerHost` field. An agent host takes address, port (default 3000), HTTPS and a token, sent as separate fields so the server builds and validates the URL. The token input is write-only: an edit shows "token set" and a Replace button, and a blank token is left out of the request so the stored one stays. The type switch is disabled on edit because the server refuses a type change. With HTTPS off the form shows an "Allow plain HTTP (trusted network only)" checkbox and a warning, and Save, Add and Test connection stay disabled until it is ticked, mirroring the server's refusal (`insecureBlocked`).
 
 Test connection before saving posts the form to `POST /api/settings/hosts/test`, which saves nothing. On an edit with no new token it sends the host id, and the server tests with the stored token. A successful test prints the agent version, engine and token scope. A failed one prints the server's text unchanged (rejected token, refused connection, version mismatch), so the admin sees what to fix. Changing any field clears the previous result, so a stale "Connected" never sits beside a different address.
 
-The Hosts tab shows an **API** badge where SSH hosts show **SSH**, and the host card adds the agent's version. The badge title carries the version too.
+The Hosts tab shows an **API** badge where SSH hosts show **SSH**, and the host card adds the agent's version. The badge title carries the version too. An agent reached over plain HTTP also gets a **Plain HTTP** badge in the warning hue, here and in the Settings host row. It is words as well as colour, so it does not rely on hue alone. A host the server refuses (an `http://` entry without the opt-in) shows the reason in the Settings row like a token error.
 
 ## Accessibility
 

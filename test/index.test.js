@@ -1878,3 +1878,7 @@ test('the agent API is not mounted unless AGENT_ENABLED=true', async () => {
   const admin = await loginAs(ADMIN_USER, ADMIN_PASSWORD);
   assert.equal((await admin.get('/api/agent/v1/token')).status, 404);
 });
+
+test('without AGENT_PORT there is no separate agent listener', () => {
+  assert.equal(require('../server/index').agentApp, null);
+});

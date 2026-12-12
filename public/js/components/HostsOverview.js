@@ -13,6 +13,7 @@ import {
   memPercent,
   downForLabel,
 } from '../lib/hostOverview.js';
+import { INSECURE_TITLE } from '../lib/hostForm.js';
 
 // The Hosts tab: one row per configured host from GET /api/overview. Mounted with v-if and owns its
 // own chained poll, so it costs one request per POLL_MS only while on screen. See docs/architecture/frontend.md.
@@ -26,6 +27,7 @@ export default {
   data() {
     return {
       sparkIdleCpu: SPARK_IDLE_CPU_PERCENT,
+      insecureTitle: INSECURE_TITLE,
       rows: null,
       error: null,
       failures: 0,
@@ -140,6 +142,7 @@ export default {
               <td>
                 <span class="host-name">{{ row.name }}</span> <span v-if="row.remote" class="host-kind muted" title="Reached over SSH">SSH</span>
                 <span v-if="row.type === 'agent'" class="host-kind muted" :title="agentTitle(row)">API</span>
+                <span v-if="row.insecure" class="host-kind host-insecure" :title="insecureTitle">Plain HTTP</span>
                 <span v-if="row.engine === 'podman'" class="host-kind muted" title="A Podman engine, through its Docker-compatible API">Podman</span>
                 <span v-if="row.id === selectedHostId" class="visually-hidden"> (selected)</span>
               </td>

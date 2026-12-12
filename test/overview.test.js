@@ -72,6 +72,7 @@ test('hostOverview', async (t) => {
       remote: false,
       type: 'docker',
       agent: null,
+      insecure: false,
       engine: null,
       polled: true,
       reachable: true,
@@ -192,4 +193,10 @@ test('buildHostSpark', async (t) => {
     const { cpu } = buildHostSpark([row(last - 60 * 60_000, 9, 9), row(last + 60_000, 9, 9)], now);
     assert.ok(cpu.every((v) => v === null));
   });
+});
+
+test('an agent host reached over plain HTTP is flagged insecure, an https one is not', () => {
+  const row = (agentUrl) => hostOverview({ host: { id: 'edge-01', type: 'agent', agentUrl }, snapshot: null });
+  assert.equal(row('http://edge-01.example.com:3000').insecure, true);
+  assert.equal(row('https://edge-01.example.com:443').insecure, false);
 });

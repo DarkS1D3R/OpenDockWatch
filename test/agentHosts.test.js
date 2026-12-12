@@ -11,7 +11,7 @@ const agentClient = require('../server/agentClient');
 const docker = require('../server/docker');
 const hostDriver = require('../server/hostDriver');
 
-const { parseAgentUrl, hasLocalHost, isAgentHost, isValidAgentFingerprint } = hosts;
+const { parseAgentUrl, hasLocalHost, isAgentHost, insecureTransportError } = hosts;
 
 test.describe('agent URL validation', () => {
   test('accepts http and https, and defaults the port to 3000', () => {
@@ -56,10 +56,12 @@ test.describe('agent URL validation', () => {
     }
   });
 
-  test('fingerprint format', () => {
-    assert.ok(isValidAgentFingerprint(`sha256:${'ab'.repeat(32)}`));
-    assert.ok(!isValidAgentFingerprint('sha256:abc'));
-    assert.ok(!isValidAgentFingerprint(`md5:${'ab'.repeat(32)}`));
+  test('plain HTTP is refused unless allowInsecure is exactly true; https never needs it', () => {
+    assert.match(insecureTransportError('http://edge-01.example.com:3000', undefined), /plain HTTP/);
+    assert.match(insecureTransportError('http://edge-01.example.com:3000', false), /plain HTTP/);
+    assert.match(insecureTransportError('http://edge-01.example.com:3000', 'true'), /plain HTTP/);
+    assert.equal(insecureTransportError('http://edge-01.example.com:3000', true), null);
+    assert.equal(insecureTransportError('https://edge-01.example.com:443', undefined), null);
   });
 });
 

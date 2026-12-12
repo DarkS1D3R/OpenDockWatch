@@ -8,7 +8,7 @@ const {
   hasLocalHost,
   isAgentHost,
   parseAgentUrl,
-  isValidAgentFingerprint,
+  insecureTransportError,
   DEFAULT_AGENT_PORT,
 } = require('../hosts');
 const secrets = require('../secrets');
@@ -299,7 +299,15 @@ function publicHost(host) {
   const { token, ...rest } = host; // a hand-edited hosts.json must not leak a stray field either
   void token;
   if (!isAgentHost(host)) return rest;
-  return { ...rest, tokenSet: secrets.hasToken(host.id), tokenError: secrets.tokenProblem(host.id), agent: agentClient.getFacts(host.id) };
+  return {
+    ...rest,
+    tokenSet: secrets.hasToken(host.id),
+    tokenError: secrets.tokenProblem(host.id),
+    insecure: /^http:/i.test(String(host.agentUrl)),
+    allowInsecure: host.allowInsecure === true,
+    transportError: insecureTransportError(host.agentUrl, host.allowInsecure),
+    agent: agentClient.getFacts(host.id),
+  };
 }
 
 function publicHosts(list) {
@@ -329,10 +337,9 @@ function tokenError(token) {
   return parseBearer(`Bearer ${token}`) ? null : 'token must be an OpenDockWatch API token (odw_ followed by 43 characters)';
 }
 
-function fingerprintError(value) {
-  return value === undefined || value === '' || isValidAgentFingerprint(value)
-    ? null
-    : 'tlsFingerprint must look like sha256: followed by 64 hex characters';
+// Plain HTTP is stored only with an explicit allowInsecure: true; the flag is dropped for an https address.
+function allowInsecureFor(agentUrl, flag) {
+  return /^http:/i.test(agentUrl) && flag === true;
 }
 
 // Host management (add/edit/remove monitored Docker hosts, including SSH-based remote ones) -
@@ -382,15 +389,15 @@ function addAgentHost(req, res, hosts) {
   if (address.error) return res.status(400).json({ error: address.error });
   const badToken = typeof body.token !== 'string' ? 'token is required' : tokenError(body.token);
   if (badToken) return res.status(400).json({ error: badToken });
-  const badPrint = fingerprintError(body.tlsFingerprint);
-  if (badPrint) return res.status(400).json({ error: badPrint });
+  const insecure = insecureTransportError(address.agentUrl, body.allowInsecure);
+  if (insecure) return res.status(400).json({ error: insecure });
   try {
     secrets.setToken(body.id, body.token);
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
   const host = { id: body.id, name: body.name || undefined, type: 'agent', agentUrl: address.agentUrl, edges: [] };
-  if (body.tlsFingerprint) host.tlsFingerprint = body.tlsFingerprint;
+  if (allowInsecureFor(address.agentUrl, body.allowInsecure)) host.allowInsecure = true;
   const updated = [...hosts, host];
   try {
     saveHosts(updated);
@@ -426,8 +433,9 @@ router.put('/settings/hosts/:id', requireAdmin, (req, res) => {
     }
     const badToken = hasToken ? tokenError(typeof body.token === 'string' ? body.token : '') : null;
     if (badToken) return res.status(400).json({ error: badToken });
-    const badPrint = fingerprintError(body.tlsFingerprint);
-    if (badPrint) return res.status(400).json({ error: badPrint });
+    const allowInsecure = body.allowInsecure === undefined ? existing.allowInsecure === true : body.allowInsecure === true;
+    const insecure = insecureTransportError(address.agentUrl, allowInsecure);
+    if (insecure) return res.status(400).json({ error: insecure });
     if (hasToken) {
       try {
         secrets.setToken(existing.id, body.token);
@@ -435,8 +443,13 @@ router.put('/settings/hosts/:id', requireAdmin, (req, res) => {
         return res.status(400).json({ error: err.message });
       }
     }
-    updatedHost = { ...existing, name: name || undefined, agentUrl: address.agentUrl };
-    if (body.tlsFingerprint !== undefined) updatedHost.tlsFingerprint = body.tlsFingerprint || undefined;
+    updatedHost = {
+      ...existing,
+      name: name || undefined,
+      agentUrl: address.agentUrl,
+      allowInsecure: allowInsecureFor(address.agentUrl, allowInsecure) || undefined,
+    };
+    delete updatedHost.tlsFingerprint; // no longer a setting: dropped when the host is next saved
   } else {
     if (!isValidDockerHostUrl(dockerHost)) {
       return res.status(400).json({ error: HOST_URL_ERROR });
@@ -497,6 +510,9 @@ router.post('/settings/hosts/test', requireAdmin, async (req, res) => {
   const wantsAddress = body.agentUrl !== undefined || body.address !== undefined;
   const address = !wantsAddress && saved ? { agentUrl: saved.agentUrl } : agentUrlFromBody(body);
   if (address.error) return res.status(400).json({ error: address.error });
+  const allowInsecure = body.allowInsecure === undefined ? !!saved && saved.allowInsecure === true : body.allowInsecure === true;
+  const insecure = insecureTransportError(address.agentUrl, allowInsecure);
+  if (insecure) return res.status(400).json({ error: insecure });
   let token = body.token;
   if (token === undefined || token === '') {
     if (saved && address.agentUrl !== saved.agentUrl) return res.status(400).json({ error: NEW_ADDRESS_NEEDS_TOKEN });
@@ -511,7 +527,7 @@ router.post('/settings/hosts/test', requireAdmin, async (req, res) => {
     if (badToken) return res.status(400).json({ error: badToken });
   }
   try {
-    const meta = await agentClient.testDraftConnection(address.agentUrl, token);
+    const meta = await agentClient.testDraftConnection(address.agentUrl, token, { allowInsecure });
     logger.info('settings.hosts.test_draft', { user: req.session.username, agentUrl: address.agentUrl, ok: true });
     res.json({
       ok: true,

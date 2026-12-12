@@ -71,7 +71,6 @@ function isAgentHost(host) {
 }
 
 const DEFAULT_AGENT_PORT = 3000;
-const AGENT_FINGERPRINT_RE = /^sha256:[0-9a-fA-F]{64}$/;
 
 // Strict on purpose: the token is sent to whatever this names. Returns { url } in canonical form
 // (scheme://host:port, no path) or { error }. The port defaults to 3000 when the input has none.
@@ -96,8 +95,10 @@ function parseAgentUrl(input) {
   return { url: `${parsed.protocol}//${parsed.hostname}:${port}` };
 }
 
-function isValidAgentFingerprint(value) {
-  return typeof value === 'string' && AGENT_FINGERPRINT_RE.test(value);
+// The token never goes over plain HTTP unless this host opted in (allowInsecure: true). Returns the refusal text or null.
+function insecureTransportError(agentUrl, allowInsecure) {
+  if (typeof agentUrl !== 'string' || !/^http:/i.test(agentUrl) || allowInsecure === true) return null;
+  return 'plain HTTP to an agent is refused because the token would travel unencrypted: use https (behind a reverse proxy), or allow plain HTTP for this host on a trusted network only (allowInsecure)';
 }
 
 // Invalidate on any change under config/ - covers editing hosts.json in place and it being
@@ -120,6 +121,6 @@ module.exports = {
   hasLocalHost,
   isAgentHost,
   parseAgentUrl,
-  isValidAgentFingerprint,
+  insecureTransportError,
   DEFAULT_AGENT_PORT,
 };

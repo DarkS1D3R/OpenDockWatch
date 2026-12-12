@@ -14,7 +14,16 @@ test('draftFromAgentUrl splits a saved address into the form fields', () => {
 
 test('agentBody leaves a blank token out, so an edit keeps the stored one', () => {
   const draft = { id: 'edge-01', name: '', address: ' example.com ', port: '8080', https: true, token: '' };
-  assert.deepEqual(m.agentBody(draft), { type: 'agent', address: 'example.com', port: 8080, https: true, id: 'edge-01' });
+  assert.deepEqual(m.agentBody(draft), {
+    type: 'agent',
+    address: 'example.com',
+    port: 8080,
+    https: true,
+    allowInsecure: false,
+    id: 'edge-01',
+  });
+  assert.equal(m.agentBody({ ...draft, https: false, allowInsecure: true }).allowInsecure, true);
+  assert.equal(m.agentBody({ ...draft, https: true, allowInsecure: true }).allowInsecure, false, 'https never carries the opt-in');
   assert.equal(m.agentBody({ ...draft, token: 'odw_x' }).token, 'odw_x');
   assert.equal(m.agentBody({ ...draft, port: '' }).port, 3000);
 });
@@ -32,4 +41,10 @@ test('the list line shows an agent host by its URL', () => {
   assert.equal(m.hostAddressLabel({ type: 'agent', agentUrl: 'http://edge-01.example.com:3000' }), 'http://edge-01.example.com:3000');
   assert.equal(m.hostAddressLabel({ dockerHost: 'ssh://u@h' }), 'ssh://u@h');
   assert.equal(m.hostAddressLabel({ dockerHost: null }), 'local socket');
+});
+
+test('plain HTTP blocks the form until the opt-in is ticked; https never does', () => {
+  assert.equal(m.insecureBlocked({ https: false, allowInsecure: false }), true);
+  assert.equal(m.insecureBlocked({ https: false, allowInsecure: true }), false);
+  assert.equal(m.insecureBlocked({ https: true, allowInsecure: false }), false);
 });

@@ -3164,6 +3164,15 @@ table.hosts-table tr:last-child td {
   border-radius: 4px;
   padding: 0 4px;
 }
+/* An agent reached over plain HTTP: the warning hue plus the words, never colour alone. */
+.host-kind.host-insecure {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+.host-insecure-note {
+  color: var(--warn);
+  margin: 0 0 8px;
+}
 .host-status {
   display: inline-flex;
   align-items: center;

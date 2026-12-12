@@ -68,6 +68,8 @@ function newState(id, parsed) {
 function stateFor(host) {
   const parsed = hosts.parseAgentUrl(host.agentUrl);
   if (parsed.error) throw agentError(`host "${host.id}": ${parsed.error}`, { code: 'EAGENTURL' });
+  const insecure = hosts.insecureTransportError(parsed.url, host.allowInsecure);
+  if (insecure) throw agentError(`host "${host.id}": ${insecure}`, { code: 'EINSECURE' });
   let state = states.get(host.id);
   if (state && state.base !== parsed.url) {
     state.agent.destroy();
@@ -117,6 +119,21 @@ function release(state, poolName = 'main') {
   }
 }
 
+// Certificate verification is never relaxed (no rejectUnauthorized, no checkServerIdentity): see server.md#agent-transport.
+const CERT_TEXT = {
+  DEPTH_ZERO_SELF_SIGNED_CERT: 'self-signed certificate',
+  SELF_SIGNED_CERT_IN_CHAIN: 'self-signed certificate in the chain',
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: 'unable to verify the certificate chain',
+  UNABLE_TO_GET_ISSUER_CERT: 'unknown certificate issuer',
+  UNABLE_TO_GET_ISSUER_CERT_LOCALLY: 'unknown certificate issuer',
+  CERT_HAS_EXPIRED: 'certificate has expired',
+  CERT_NOT_YET_VALID: 'certificate is not yet valid',
+  CERT_REVOKED: 'certificate was revoked',
+  CERT_UNTRUSTED: 'certificate is not trusted',
+  HOSTNAME_MISMATCH: 'certificate does not match the host name',
+  ERR_TLS_CERT_ALTNAME_INVALID: 'certificate does not match the host name',
+};
+
 const NETWORK_TEXT = {
   ECONNREFUSED: 'connection refused',
   ENOTFOUND: 'host name not found',
@@ -129,6 +146,12 @@ const NETWORK_TEXT = {
 
 function networkError(state, err) {
   const code = err.code || '';
+  if (CERT_TEXT[code]) {
+    return agentError(
+      `agent at ${state.url.host}: the agent's certificate is not trusted (${CERT_TEXT[code]}): put the agent behind a reverse proxy with a CA-signed certificate, or add your private CA with NODE_EXTRA_CA_CERTS`,
+      { code, transport: true, certificate: true }
+    );
+  }
   const text = NETWORK_TEXT[code] || (code.startsWith('ERR_TLS') || code.includes('CERT') ? `TLS error (${err.message})` : err.message);
   return agentError(`agent at ${state.url.host}: ${text}${NETWORK_TEXT[code] ? ` (${code})` : ''}`, { code, transport: true });
 }
@@ -427,9 +450,11 @@ async function testHostConnection(host) {
 
 // Tests an unsaved address and token (Settings > Hosts, before Save). A throwaway state, never put in
 // `states`, and `draft` keeps it out of reachability bookkeeping; the token goes only to that address.
-async function testDraftConnection(agentUrl, token) {
+async function testDraftConnection(agentUrl, token, { allowInsecure = false } = {}) {
   const parsed = hosts.parseAgentUrl(agentUrl);
   if (parsed.error) throw agentError(parsed.error, { code: 'EAGENTURL' });
+  const insecure = hosts.insecureTransportError(parsed.url, allowInsecure);
+  if (insecure) throw agentError(insecure, { code: 'EINSECURE' });
   const state = newState('(draft)', parsed);
   const host = { id: '(draft)', draft: true, agentUrl: parsed.url };
   try {
@@ -787,6 +812,7 @@ function streamEvents(host, { since } = {}) {
   };
 
   (async () => {
+    await null; // the caller attaches its listeners first, so a refusal from stateFor is heard
     try {
       const state = stateFor(host);
       const token = secrets.getToken(host.id);
@@ -861,6 +887,7 @@ function streamEvents(host, { since } = {}) {
 module.exports = {
   limits,
   _states: states,
+  _networkError: networkError,
   SUPPORTED_API_VERSION,
   getMeta,
   getFacts,

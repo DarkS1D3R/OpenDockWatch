@@ -64,6 +64,7 @@ function hostOverview({ host, snapshot, openAlerts = 0, lastReachability = null,
     remote: !!host.dockerHost && host.dockerHost.startsWith('ssh://'),
     type: host.type === 'agent' ? 'agent' : 'docker',
     agent: host.type === 'agent' ? agentFacts : null,
+    insecure: host.type === 'agent' && /^http:/i.test(String(host.agentUrl)),
     // Last known, kept while down - the engine doesn't change because the host went away.
     engine: (snapshot && snapshot.hostInfo && snapshot.hostInfo.engine) || null,
     polled,

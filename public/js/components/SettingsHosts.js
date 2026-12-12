@@ -1,6 +1,15 @@
 import { apiGetHostsConfig, apiAddHost, apiUpdateHost, apiDeleteHost, apiTestHost, apiTestDraftHost } from '../api.js';
 import { withStatus } from '../lib/settingsSection.js';
-import { emptyHostDraft, draftFromAgentUrl, agentBody, agentTestMessage, hostAddressLabel, DEFAULT_AGENT_PORT } from '../lib/hostForm.js';
+import {
+  emptyHostDraft,
+  draftFromAgentUrl,
+  agentBody,
+  agentTestMessage,
+  hostAddressLabel,
+  insecureBlocked,
+  INSECURE_TITLE,
+  DEFAULT_AGENT_PORT,
+} from '../lib/hostForm.js';
 import ConfirmButton from './ConfirmButton.js';
 
 // The Settings panel's Hosts tab. Split out of the former single SettingsPanel.js - see
@@ -22,6 +31,7 @@ export default {
       testingHostId: null,
       hostTestResults: {}, // hostId -> { ok, message }; 'new' and 'edit' hold the form's draft tests
       defaultPort: DEFAULT_AGENT_PORT,
+      insecureTitle: INSECURE_TITLE,
     };
   },
   async mounted() {
@@ -37,7 +47,7 @@ export default {
     },
     canAdd() {
       if (this.saving || !this.newHost.id) return false;
-      return this.newHost.type === 'agent' ? !!(this.newHost.address.trim() && this.newHost.token) : true;
+      return this.newHost.type === 'agent' ? !!(this.newHost.address.trim() && this.newHost.token) && !insecureBlocked(this.newHost) : true;
     },
     // A stored token is only sent to the address it was saved for, so a changed address needs a typed one.
     addressChanged() {
@@ -55,10 +65,13 @@ export default {
     },
     canSaveEdit() {
       if (this.saving || this.editTokenMissing) return false;
-      return this.editHostDraft.type !== 'agent' || !!this.editHostDraft.address.trim();
+      return this.editHostDraft.type !== 'agent' || (!!this.editHostDraft.address.trim() && !insecureBlocked(this.editHostDraft));
     },
     canTestEdit() {
-      return !!this.editHostDraft.address.trim() && !this.editTokenMissing;
+      return !!this.editHostDraft.address.trim() && !this.editTokenMissing && !insecureBlocked(this.editHostDraft);
+    },
+    canTestNew() {
+      return !!this.newHost.address.trim() && !!this.newHost.token && !insecureBlocked(this.newHost);
     },
   },
   methods: {
@@ -79,7 +92,14 @@ export default {
       this.clearDraftResult('edit');
       this.editHostDraft =
         host.type === 'agent'
-          ? { ...emptyHostDraft(), type: 'agent', id: host.id, name: host.name || '', ...draftFromAgentUrl(host.agentUrl) }
+          ? {
+              ...emptyHostDraft(),
+              type: 'agent',
+              id: host.id,
+              name: host.name || '',
+              ...draftFromAgentUrl(host.agentUrl),
+              allowInsecure: host.allowInsecure === true,
+            }
           : { ...emptyHostDraft(), id: host.id, name: host.name || '', dockerHost: host.dockerHost || '' };
       this.error = null;
       this.status = null;
@@ -176,6 +196,10 @@ export default {
             <label class="checkbox-label">
               <input type="checkbox" v-model="editHostDraft.https" @change="clearDraftResult('edit')" /> Use HTTPS
             </label>
+            <label v-if="!editHostDraft.https" class="checkbox-label">
+              <input type="checkbox" v-model="editHostDraft.allowInsecure" @change="clearDraftResult('edit')" /> Allow plain HTTP (trusted network only)
+            </label>
+            <p v-if="!editHostDraft.https" class="host-insecure-note small" role="note">Warning: plain HTTP sends the API token unencrypted. Tick the box only on a network you trust; otherwise use HTTPS behind a reverse proxy.</p>
             <div class="modal-field">
               <template v-if="!tokenFieldShown">
                 <span>API token</span>
@@ -214,10 +238,12 @@ export default {
           <div class="host-row-main">
             <strong>{{ h.name || h.id }}</strong>
             <span v-if="h.type === 'agent'" class="host-kind muted" title="Reached through another OpenDockWatch's agent API">API</span>
+            <span v-if="h.insecure" class="host-kind host-insecure" :title="insecureTitle">Plain HTTP</span>
             <span class="muted small">{{ addressLabel(h) }}</span>
           </div>
           <p v-if="h.type === 'agent' && h.tokenError" class="error small" role="alert">{{ h.tokenError }}</p>
           <p v-else-if="h.type === 'agent' && !h.tokenSet" class="error small" role="alert">No API token is stored for this host; edit it and enter one.</p>
+          <p v-if="h.type === 'agent' && h.transportError" class="error small" role="alert">{{ h.transportError }}</p>
           <p v-if="hostTestResults[h.id]" :class="hostTestResults[h.id].ok ? 'muted small' : 'error'" role="status">
             {{ hostTestResults[h.id].ok ? '✓' : '✕' }} {{ hostTestResults[h.id].message }}
           </p>
@@ -256,11 +282,14 @@ export default {
         <label class="checkbox-label">
           <input type="checkbox" v-model="newHost.https" @change="clearDraftResult('new')" /> Use HTTPS
         </label>
+        <label v-if="!newHost.https" class="checkbox-label">
+          <input type="checkbox" v-model="newHost.allowInsecure" @change="clearDraftResult('new')" /> Allow plain HTTP (trusted network only)
+        </label>
+        <p v-if="!newHost.https" class="host-insecure-note small" role="note">Warning: plain HTTP sends the API token unencrypted. Tick the box only on a network you trust; otherwise use HTTPS behind a reverse proxy.</p>
         <label class="modal-field">
           API token
           <input type="password" autocomplete="new-password" v-model="newHost.token" placeholder="odw_…" @input="clearDraftResult('new')" />
         </label>
-        <p v-if="!newHost.https" class="muted small">Plain HTTP sends the token unencrypted. Use it only on a network you trust.</p>
         <p v-if="hostTestResults.new" :class="hostTestResults.new.ok ? 'muted small' : 'error'" role="status">
           {{ hostTestResults.new.ok ? '✓' : '✕' }} {{ hostTestResults.new.message }}
         </p>
@@ -271,7 +300,7 @@ export default {
       </label>
       <div class="modal-actions">
         <button :disabled="!canAdd" @click="addHost">Add host</button>
-        <button v-if="newHost.type === 'agent'" class="small-btn" :disabled="testingHostId === 'new' || !newHost.address.trim() || !newHost.token" @click="testDraft('new')">
+        <button v-if="newHost.type === 'agent'" class="small-btn" :disabled="testingHostId === 'new' || !canTestNew" @click="testDraft('new')">
           {{ testingHostId === 'new' ? 'Testing…' : 'Test connection' }}
         </button>
       </div>

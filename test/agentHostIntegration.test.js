@@ -131,7 +131,7 @@ const fixtures = {
 const viaJson = (value) => JSON.parse(JSON.stringify(value));
 
 test.describe('contract: agentClient returns what docker.js returned on the agent', () => {
-  const host = () => ({ id: 'edge-01', type: 'agent', agentUrl, edges: [] });
+  const host = () => ({ id: 'edge-01', type: 'agent', allowInsecure: true, agentUrl, edges: [] });
   test.before(() => secretsFor('edge-01'));
   test.beforeEach((t) => {
     t.mock.method(hosts, 'loadHosts', () => [{ id: 'edge-local', name: 'Edge Local', dockerHost: null, edges: [] }]);
@@ -223,6 +223,7 @@ test.describe('Settings > Hosts with agent hosts', () => {
     address: '127.0.0.1',
     port: Number(new URL(agentUrl).port),
     https: false,
+    allowInsecure: true,
     token,
     ...extra,
   });
@@ -249,6 +250,35 @@ test.describe('Settings > Hosts with agent hosts', () => {
     assert.ok(!JSON.stringify((await adminSession.get('/api/settings/hosts')).body).includes(token));
     assert.equal(metricsCollector.addHost.mock.callCount(), 1);
     assert.equal(eventWatcher.addHost.mock.callCount(), 1);
+  });
+
+  test('an http host saved without the opt-in shows why it is refused, and one with it shows the flag', async () => {
+    fs.writeFileSync(
+      HOSTS_PATH,
+      JSON.stringify([
+        { id: 'edge-01', type: 'agent', agentUrl, edges: [], tlsFingerprint: 'sha256:stale' },
+        { id: 'edge-02', type: 'agent', agentUrl, allowInsecure: true, edges: [] },
+        { id: 'edge-03', type: 'agent', agentUrl: 'https://edge-03.example.com:443', edges: [] },
+      ])
+    );
+    const list = (await adminSession.get('/api/settings/hosts')).body;
+    const by = (id) => list.find((h) => h.id === id);
+    assert.match(by('edge-01').transportError, /plain HTTP to an agent is refused/);
+    assert.equal(by('edge-01').insecure, true);
+    assert.equal(by('edge-01').allowInsecure, false);
+    assert.equal(by('edge-02').transportError, null);
+    assert.equal(by('edge-02').allowInsecure, true);
+    assert.equal(by('edge-03').insecure, false);
+    assert.equal(by('edge-03').transportError, null);
+    const saved = await adminSession.put('/api/settings/hosts/edge-01').send({ name: 'Renamed' });
+    assert.equal(saved.status, 400, 'an edit of a refused host cannot keep it plain without the opt-in');
+    const ok = await adminSession.put('/api/settings/hosts/edge-01').send({ name: 'Renamed', allowInsecure: true });
+    assert.equal(ok.status, 200);
+    const stored = JSON.parse(fs.readFileSync(HOSTS_PATH, 'utf8')).find((h) => h.id === 'edge-01');
+    assert.equal(stored.allowInsecure, true);
+    assert.ok(!('tlsFingerprint' in stored), 'the stale field is dropped on save');
+    const rows = (await adminSession.get('/api/overview')).body;
+    assert.equal((rows.hosts || rows).find((r) => r.id === 'edge-02').insecure, true);
   });
 
   test('an agent host does not occupy the local socket slot, and a CLI host still can', async () => {
@@ -278,7 +308,9 @@ test.describe('Settings > Hosts with agent hosts', () => {
     await bad({ port: 'abc' }, /port/);
     await bad({ token: 'not-a-token' }, /OpenDockWatch API token/);
     await bad({ token: undefined }, /token is required/);
-    await bad({ tlsFingerprint: 'sha256:short' }, /tlsFingerprint/);
+    await bad({ allowInsecure: false }, /plain HTTP to an agent is refused/);
+    await bad({ allowInsecure: undefined }, /plain HTTP to an agent is refused/);
+    await bad({ allowInsecure: 'true' }, /plain HTTP to an agent is refused/);
     await bad({ type: 'weird' }, /type must be/);
     await bad({ id: 'bad id' }, /id is required/);
     await bad({ agentUrl: 'ftp://example.com' }, /agentUrl/);
@@ -346,6 +378,7 @@ test.describe('Settings > Hosts with agent hosts', () => {
       address: '127.0.0.1',
       port: Number(new URL(agentUrl).port),
       https: false,
+      allowInsecure: true,
       token,
       ...extra,
     });
@@ -363,6 +396,13 @@ test.describe('Settings > Hosts with agent hosts', () => {
       assert.deepEqual(snapshotFiles(), before);
       assert.equal(agentClient.getMeta('(draft)'), null, 'no connection state is kept for a draft');
       assert.equal(metricsCollector.addHost.mock.callCount(), 0);
+    });
+
+    test('plain HTTP without the opt-in is refused before any request is made', async () => {
+      const res = await adminSession.post(DRAFT).send(draft({ allowInsecure: false }));
+      assert.equal(res.status, 400);
+      assert.match(res.body.error, /plain HTTP to an agent is refused/);
+      assert.equal(agentClient.getMeta('(draft)'), null);
     });
 
     test('a saved host with no token typed is tested with its stored token', async () => {
@@ -494,7 +534,7 @@ test.describe('Settings > Hosts with agent hosts', () => {
 });
 
 test.describe('a central monitors an agent host end to end', () => {
-  const central = () => ({ id: 'edge-09', name: 'Edge 09', type: 'agent', agentUrl, edges: [] });
+  const central = () => ({ id: 'edge-09', name: 'Edge 09', type: 'agent', allowInsecure: true, agentUrl, edges: [] });
 
   test.before(() => require('../server/secrets').setToken('edge-09', token));
   test.beforeEach((t) => {
@@ -597,7 +637,10 @@ test.describe('a central monitors an agent host end to end', () => {
 });
 
 test('the agent host list never carries a token even if hosts.json has a stray token field', async () => {
-  fs.writeFileSync(HOSTS_PATH, JSON.stringify([{ id: 'edge-01', type: 'agent', agentUrl, token: 'odw_leaked', edges: [] }]));
+  fs.writeFileSync(
+    HOSTS_PATH,
+    JSON.stringify([{ id: 'edge-01', type: 'agent', allowInsecure: true, agentUrl, token: 'odw_leaked', edges: [] }])
+  );
   await new Promise((resolve) => setTimeout(resolve, 50));
   const res = await adminSession.get('/api/settings/hosts');
   assert.ok(!JSON.stringify(res.body).includes('odw_leaked'));
@@ -605,7 +648,7 @@ test('the agent host list never carries a token even if hosts.json has a stray t
 
 test.describe('logs through an agent host, end to end', () => {
   const { getOpenLogStreams } = require('../server/routes/containers');
-  const central = () => ({ id: 'edge-11', name: 'Edge 11', type: 'agent', agentUrl, edges: [] });
+  const central = () => ({ id: 'edge-11', name: 'Edge 11', type: 'agent', allowInsecure: true, agentUrl, edges: [] });
   let readToken;
   let cookie;
 
@@ -799,7 +842,7 @@ test.describe('actions through an agent host, end to end', () => {
   const composeScripts = require('../server/composeScripts');
   const agentCompose = require('../server/agentCompose');
   const logger = require('../server/logger');
-  const central = () => ({ id: 'edge-12', name: 'Edge 12', type: 'agent', agentUrl, edges: [] });
+  const central = () => ({ id: 'edge-12', name: 'Edge 12', type: 'agent', allowInsecure: true, agentUrl, edges: [] });
   const savedHosts = [{ id: 'edge-local', name: 'Edge Local', dockerHost: null, edges: [] }];
   const CID = 'abc123def456';
   let logsToken;
@@ -1001,7 +1044,7 @@ test.describe('actions through an agent host, end to end', () => {
     });
     await new Promise((resolve) => stub.listen(0, '127.0.0.1', resolve));
     try {
-      const old = { id: 'edge-13', type: 'agent', agentUrl: `http://127.0.0.1:${stub.address().port}`, edges: [] };
+      const old = { id: 'edge-13', type: 'agent', allowInsecure: true, agentUrl: `http://127.0.0.1:${stub.address().port}`, edges: [] };
       require('../server/secrets').setToken('edge-13', token);
       await assert.rejects(hostDriver.containerAction(old, CID, 'stop'), { message: /does not run actions; upgrade it/ });
       await assert.rejects(agentClient.composeGroupAction(old, 'shop', 'stop'), { message: /does not run actions; upgrade it/ });
@@ -1017,7 +1060,7 @@ test.describe('a forwarded compose script outliving its host entry', () => {
   const agentCompose = require('../server/agentCompose');
   const composeScripts = require('../server/composeScripts');
   const savedHosts = [{ id: 'edge-local', name: 'Edge Local', dockerHost: null, edges: [] }];
-  const entry = (url) => ({ id: 'edge-14', name: 'Edge 14', type: 'agent', agentUrl: url, edges: [] });
+  const entry = (url) => ({ id: 'edge-14', name: 'Edge 14', type: 'agent', allowInsecure: true, agentUrl: url, edges: [] });
   test.beforeEach((t) => {
     agentCompose.timing.pollMs = 20;
     t.after(() => {
