@@ -29,7 +29,9 @@ export default {
     actionInFlight: { type: Object, default: () => ({}) },
     groupActionInFlight: { type: Object, default: () => ({}) },
     selectedContainerId: { type: String, default: null },
-    isAdmin: { type: Boolean, default: false },
+    // Whether start/stop/restart are offered: the central role and, on an agent host, its token scope.
+    canAct: { type: Boolean, default: false },
+    canLogs: { type: Boolean, default: true },
     // Docker's view of host memory, to tell a real memory limit from "no limit" in docker stats.
     hostMemTotalBytes: { type: Number, default: null },
   },
@@ -190,7 +192,7 @@ export default {
             {{ groupName }} <span class="muted">({{ items.length }})</span>
             <span v-if="groupProblems[groupName]" class="problem-chip" :class="'problem-' + groupProblems[groupName].level">{{ groupProblems[groupName].label }}</span>
           </button>
-          <div v-if="isAdmin && isRealGroup(groupName)" class="group-actions" @click.stop title="Batch action for every container in this compose project">
+          <div v-if="canAct && isRealGroup(groupName)" class="group-actions" @click.stop title="Batch action for every container in this compose project">
             <button v-for="g in groupActions(items)" :key="g.action" :disabled="!!groupActionInFlight[groupName]" @click="$emit('group-action', groupName, g.action)">{{ g.label }}</button>
           </div>
         </div>
@@ -263,8 +265,8 @@ export default {
               </td>
               <td class="muted" :title="c.ports">{{ portsCell(c.ports) }}</td>
               <td class="actions" @click.stop>
-                <button @click="$emit('open-logs', c.id)" title="Open the log viewer for this container">Logs</button>
-                <template v-if="isAdmin">
+                <button v-if="canLogs" @click="$emit('open-logs', c.id)" title="Open the log viewer for this container">Logs</button>
+                <template v-if="canAct">
                   <button v-for="a in rowActions(c)" :key="a.action" :disabled="!!actionInFlight[c.id]" @click="$emit('action', c, a.action)">{{ a.label }}</button>
                 </template>
                 <span v-else class="muted small">read-only</span>

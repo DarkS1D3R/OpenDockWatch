@@ -322,6 +322,9 @@ function agentUrlFromBody(body) {
   return parsed.error ? { error: parsed.error } : { agentUrl: parsed.url };
 }
 
+// A stored token is only ever sent to the address it was saved for.
+const NEW_ADDRESS_NEEDS_TOKEN = 'enter the token to use a new address; a stored token is only sent to the address it was saved for';
+
 function tokenError(token) {
   return parseBearer(`Bearer ${token}`) ? null : 'token must be an OpenDockWatch API token (odw_ followed by 43 characters)';
 }
@@ -418,6 +421,9 @@ router.put('/settings/hosts/:id', requireAdmin, (req, res) => {
     const address = wantsAddress ? agentUrlFromBody(body) : { agentUrl: existing.agentUrl };
     if (address.error) return res.status(400).json({ error: address.error });
     const hasToken = body.token !== undefined && body.token !== '';
+    if (!hasToken && address.agentUrl !== existing.agentUrl) {
+      return res.status(400).json({ error: NEW_ADDRESS_NEEDS_TOKEN });
+    }
     const badToken = hasToken ? tokenError(typeof body.token === 'string' ? body.token : '') : null;
     if (badToken) return res.status(400).json({ error: badToken });
     const badPrint = fingerprintError(body.tlsFingerprint);
@@ -480,6 +486,41 @@ router.delete('/settings/hosts/:id', requireAdmin, (req, res) => {
   const alertsCleared = db.clearAlerts(req.params.id);
   logger.info('settings.hosts.remove', { user: req.session.username, host: req.params.id, alertsCleared });
   res.json(publicHosts(updated));
+});
+
+// Tests an agent address and token from the form before anything is saved: no hosts.json or secrets.json
+// write, no state kept. With an `id` of a saved agent host, a blank token falls back to its stored one.
+router.post('/settings/hosts/test', requireAdmin, async (req, res) => {
+  const body = req.body || {};
+  if (body.type !== 'agent') return res.status(400).json({ error: 'only an agent host can be tested before it is saved' });
+  const saved = typeof body.id === 'string' ? loadHosts().find((h) => h.id === body.id && isAgentHost(h)) : null;
+  const wantsAddress = body.agentUrl !== undefined || body.address !== undefined;
+  const address = !wantsAddress && saved ? { agentUrl: saved.agentUrl } : agentUrlFromBody(body);
+  if (address.error) return res.status(400).json({ error: address.error });
+  let token = body.token;
+  if (token === undefined || token === '') {
+    if (saved && address.agentUrl !== saved.agentUrl) return res.status(400).json({ error: NEW_ADDRESS_NEEDS_TOKEN });
+    if (!saved) return res.status(400).json({ error: 'token is required' });
+    try {
+      token = secrets.getToken(saved.id);
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+  } else {
+    const badToken = typeof token !== 'string' ? 'token must be a string' : tokenError(token);
+    if (badToken) return res.status(400).json({ error: badToken });
+  }
+  try {
+    const meta = await agentClient.testDraftConnection(address.agentUrl, token);
+    logger.info('settings.hosts.test_draft', { user: req.session.username, agentUrl: address.agentUrl, ok: true });
+    res.json({
+      ok: true,
+      agent: { version: meta.agentVersion, apiVersion: meta.apiVersion, scope: meta.scope, engine: meta.engine, tokenName: meta.tokenName },
+    });
+  } catch (err) {
+    logger.info('settings.hosts.test_draft', { user: req.session.username, agentUrl: address.agentUrl, ok: false });
+    dockerError(res, err);
+  }
 });
 
 // Same probe as the reachability poll, but with the real docker/ssh stderr instead of a boolean, so

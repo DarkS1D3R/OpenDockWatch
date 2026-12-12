@@ -3154,6 +3154,9 @@ table.hosts-table tr:last-child td {
   flex: 0 1 120px;
   min-width: 60px;
 }
+.host-type-switch {
+  margin-bottom: 12px;
+}
 .host-kind {
   margin-left: 6px;
   font-size: 11px;

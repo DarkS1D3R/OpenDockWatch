@@ -35,6 +35,24 @@ function agentError(message, extra = {}) {
   return Object.assign(new Error(message), extra);
 }
 
+function newState(id, parsed) {
+  const url = new URL(parsed.url);
+  const Agent = url.protocol === 'https:' ? https.Agent : http.Agent;
+  return {
+    id,
+    base: parsed.url,
+    url,
+    transport: url.protocol === 'https:' ? https : http,
+    agent: new Agent({ keepAlive: true, maxSockets: limits.maxConcurrent + 2 }),
+    active: 0,
+    queue: [],
+    meta: null,
+    metaPromise: null,
+    lastError: null,
+    lastEventTs: 0,
+  };
+}
+
 function stateFor(host) {
   const parsed = hosts.parseAgentUrl(host.agentUrl);
   if (parsed.error) throw agentError(`host "${host.id}": ${parsed.error}`, { code: 'EAGENTURL' });
@@ -44,21 +62,7 @@ function stateFor(host) {
     state = null;
   }
   if (!state) {
-    const url = new URL(parsed.url);
-    const Agent = url.protocol === 'https:' ? https.Agent : http.Agent;
-    state = {
-      id: host.id,
-      base: parsed.url,
-      url,
-      transport: url.protocol === 'https:' ? https : http,
-      agent: new Agent({ keepAlive: true, maxSockets: limits.maxConcurrent + 2 }),
-      active: 0,
-      queue: [],
-      meta: null,
-      metaPromise: null,
-      lastError: null,
-      lastEventTs: 0,
-    };
+    state = newState(host.id, parsed);
     states.set(host.id, state);
   }
   return state;
@@ -189,6 +193,7 @@ function rawGet(state, token, pathname, query, timeoutMs) {
 // What reachability bookkeeping sees. Only "could not talk to the agent" counts as a failure; a 4xx
 // from a live agent about one container does not, and the collector decides the rest from its poll.
 function track(host, err) {
+  if (host.draft) return undefined;
   if (!err) return docker.noteHostReachable(host.id);
   if (err.transport || err.status === 401 || err.code === 'EAGENTVERSION') docker.noteHostFailure(host.id, err);
   return undefined;
@@ -374,6 +379,23 @@ async function testHostConnection(host) {
   if (!reachable) throw agentError(`agent at ${state.url.host} answered, but its Docker daemon is not reachable`);
   track(host, null);
   return meta;
+}
+
+// Tests an unsaved address and token (Settings > Hosts, before Save). A throwaway state, never put in
+// `states`, and `draft` keeps it out of reachability bookkeeping; the token goes only to that address.
+async function testDraftConnection(agentUrl, token) {
+  const parsed = hosts.parseAgentUrl(agentUrl);
+  if (parsed.error) throw agentError(parsed.error, { code: 'EAGENTURL' });
+  const state = newState('(draft)', parsed);
+  const host = { id: '(draft)', draft: true, agentUrl: parsed.url };
+  try {
+    const meta = await ensureCompatible(host, state, token);
+    const { reachable } = (await send(host, state, token, '/check')).body;
+    if (!reachable) throw agentError(`agent at ${state.url.host} answered, but its Docker daemon is not reachable`);
+    return meta;
+  } finally {
+    state.agent.destroy();
+  }
 }
 
 async function getContainerStatus(host, id) {
@@ -608,6 +630,7 @@ module.exports = {
   getHostInfo,
   checkHost,
   testHostConnection,
+  testDraftConnection,
   streamEvents,
   containerAction,
   getContainerStatus,

@@ -97,6 +97,10 @@ export default {
     open(row, view = 'list') {
       this.$emit('open-host', { id: row.id, view });
     },
+    agentTitle(row) {
+      const v = row.agent && row.agent.version;
+      return v ? `Reached through the agent API (agent ${v})` : 'Reached through the agent API';
+    },
     rowLabel(row) {
       return `${row.name}, ${this.statusLabel(row)} - press Enter to open`;
     },
@@ -135,6 +139,7 @@ export default {
             >
               <td>
                 <span class="host-name">{{ row.name }}</span> <span v-if="row.remote" class="host-kind muted" title="Reached over SSH">SSH</span>
+                <span v-if="row.type === 'agent'" class="host-kind muted" :title="agentTitle(row)">API</span>
                 <span v-if="row.engine === 'podman'" class="host-kind muted" title="A Podman engine, through its Docker-compatible API">Podman</span>
                 <span v-if="row.id === selectedHostId" class="visually-hidden"> (selected)</span>
               </td>

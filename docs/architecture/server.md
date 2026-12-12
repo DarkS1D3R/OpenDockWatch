@@ -104,7 +104,11 @@ Pure parsers and per-`hostId` bookkeeping (`parseStatsLine`, `computeIoRates`, `
 
 **Host lifecycle.** Settings routes call `publicHosts`, which strips any `token` field and adds `tokenSet`, `tokenError` and `agent` facts. A host edit stays `removeHost` + `addHost`; the token is replaced only when one is sent and is never cleared except by deleting the host. The type of a host cannot change. `metricsCollector.removeHost` calls `agentClient.forgetHost`, which drops the pool and the cached facts, next to `docker.forgetHost`. The add route stores the token before saving the host, so a missing `SECRETS_KEY` refuses the host whole instead of saving one that can never connect.
 
+**Testing a draft.** `POST /api/settings/hosts/test` calls `agentClient.testDraftConnection`, which builds a throwaway state that is never put in `states`, and marks its host `draft` so `track` skips reachability bookkeeping. Nothing reaches `hosts.json` or `secrets.json`. With the id of a saved agent host and no token in the body, it reads that host's stored token, which never appears in the reply. `GET /api/hosts` carries `type` and the agent facts so the UI can cap itself by token scope.
+
 ## Agent host tokens
+
+**A stored token follows its address.** Both `PUT /settings/hosts/:id` and the draft test compare the canonical `agentUrl` with the saved one and answer 400 when it differs and no token was sent. Without this, an admin session could point a saved host's stored token at any URL, even through a test that persists nothing.
 
 **The central has to send the token, so it cannot keep only a hash.** It goes in `config/secrets.json` (mode 0600, written through a temp file and rename, in `.gitignore` and `.dockerignore`), one entry per host id, each AES-256-GCM encrypted under `SECRETS_KEY` (64 hex characters) with a fresh 12-byte IV. The host id is the GCM additional data, so a blob copied under another host's id does not decrypt. The token is never in `hosts.json`, a log line, an error message or a response; the Hosts list reports only `tokenSet`.
 

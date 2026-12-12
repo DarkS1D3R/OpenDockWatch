@@ -32,6 +32,8 @@ export default {
     // an empty Disk tile is indistinguishable from a host with nothing on disk, which is how this
     // went unnoticed for weeks on a machine where the call could never succeed at all.
     diskUsageError: { type: String, default: null },
+    // The agent facts (version, scope) when this host is reached through an agent; null otherwise.
+    agent: { type: Object, default: null },
     withDetail: { type: Boolean, default: false },
     fullscreen: { type: Boolean, default: false },
   },
@@ -244,6 +246,7 @@ export default {
         <span class="host-card-meta">
           <span class="meta-item"><svg width="14" height="14" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M10 2.5 17 6.5V13.5L10 17.5 3 13.5V6.5L10 2.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M3 6.5 10 10.5 17 6.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M10 10.5V17.5" stroke="currentColor" stroke-width="1.6"/></svg> {{ hostInfo.containers }} containers</span>
           <span class="meta-item"><svg width="14" height="14" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M3 3h7l7 7-7 7-7-7V3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="6.7" cy="6.7" r="1.3" fill="currentColor"/></svg> {{ engineLabel(hostInfo) }}</span>
+          <span v-if="agent && agent.version" class="meta-item" title="Version of the OpenDockWatch agent on this host">agent {{ agent.version }}</span>
         </span>
         <div v-if="fullscreen" class="view-toggle host-range-toggle">
           <button

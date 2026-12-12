@@ -1,0 +1,55 @@
+// Pure helpers for the Settings > Hosts form: agent host drafts, request bodies and the one-line texts.
+export const DEFAULT_AGENT_PORT = 3000;
+
+export function emptyHostDraft() {
+  return { type: 'docker', id: '', name: '', dockerHost: '', address: '', port: DEFAULT_AGENT_PORT, https: false, token: '' };
+}
+
+// Splits a saved agentUrl back into the form's address, port and HTTPS fields.
+export function draftFromAgentUrl(agentUrl) {
+  try {
+    const url = new URL(agentUrl);
+    return {
+      address: url.hostname.replace(/^\[|\]$/g, ''),
+      port: Number(url.port) || (url.protocol === 'https:' ? 443 : 80),
+      https: url.protocol === 'https:',
+    };
+  } catch {
+    return { address: '', port: DEFAULT_AGENT_PORT, https: false };
+  }
+}
+
+// The body for POST/PUT /settings/hosts and POST /settings/hosts/test. A blank token is left out, so an
+// edit keeps the stored one (and the draft test falls back to it when the id names a saved host).
+export function agentBody(draft) {
+  const body = {
+    type: 'agent',
+    address: String(draft.address || '').trim(),
+    port: Number(draft.port) || DEFAULT_AGENT_PORT,
+    https: !!draft.https,
+  };
+  if (draft.id) body.id = draft.id;
+  if (draft.name) body.name = draft.name;
+  if (draft.token) body.token = draft.token;
+  return body;
+}
+
+// "Connected. Agent 1.4.0, Docker, token scope admin." for a successful test.
+export function agentTestMessage(result) {
+  const a = (result && result.agent) || {};
+  const parts = [];
+  if (a.version) parts.push(`agent ${a.version}`);
+  if (a.engine) parts.push(a.engine === 'podman' ? 'Podman' : 'Docker');
+  parts.push(a.scope ? `token scope ${a.scope}` : 'token scope unknown');
+  return `Connected: ${parts.join(', ')}.`;
+}
+
+export function hostTypeLabel(host) {
+  return host && host.type === 'agent' ? 'OpenDockWatch agent' : 'Docker CLI';
+}
+
+// The muted line under a host's name in the list.
+export function hostAddressLabel(host) {
+  if (host.type === 'agent') return host.agentUrl;
+  return host.dockerHost || 'local socket';
+}

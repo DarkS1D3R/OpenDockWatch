@@ -33,6 +33,8 @@ Design rationale for OpenDockWatch's `public/**`: the _why_ behind non-obvious d
 - [Resources tab](#resources-tab)
 - [Hosts tab](#hosts-tab)
 - [Navigation](#navigation)
+- [Host capabilities](#host-capabilities)
+- [Agent hosts in Settings](#agent-hosts-in-settings)
 - [Accessibility](#accessibility)
 - [Server-Sent Events](#server-sent-events)
 - [Chart colours](#chart-colours)
@@ -223,6 +225,22 @@ Two groups are exempt, each listed explicitly in the test. Flow node HTML labels
 ## Navigation
 
 **Navigation is four tabs over seven views (`lib/viewGroups.js`).** The topbar shows Hosts (All hosts, Resources), Containers (List, Flow), Logs, and Activity (Alerts & events, Uptime); a `.subbar` row under it switches views inside the current tab. **The view ids are unchanged**: `view`, `setView`, `DEFAULT_VIEW`/`VALID_VIEWS` and `openHost`'s `view` all still name a single view, so the grouping is navigation only and needed no migration. A tab reopens the view last used in it (`lastViewByGroup`, in memory only). The topbar logo is a button (`goHome`) that returns to the configured default view and closes the detail and Settings panels; the root keeps `defaultView` from the session and `SettingsGeneral` emits `default-view-changed` on save/clear so it never goes stale. The All/Running/Stopped filter lives at the right of the subbar and only on the views it filters (`STATE_FILTER_VIEWS`: List, Flow, Logs). It used to sit in the topbar, disabled on Hosts and Resources, which needed a tooltip to explain. **The subbar is not sticky and is hidden in every fullscreen mode** (`showSubbar`): the 91px offsets (detail panel, sticky table headers) and the fullscreen viewport calcs count only the topbar above them, and an extra row would put all of them out. It takes the same `with-detail`/`settings-open` right margin as the host card, or the filter would sit under the fixed panel. `test/viewGroups.test.js` checks that every `VALID_VIEWS` entry sits under exactly one tab. `VIEWS` in `constants.js` is the tab list the Settings default-tab select offers, mirrored against the server's `VALID_VIEWS` by `test/sharedConstants.test.js`.
+
+## Host capabilities
+
+**What the UI offers on a host is decided in one place, `lib/hostCapabilities.js`, never by testing `type` or `scope` in a template.** `hostCan(host, 'logs' | 'actions' | 'top' | 'unmaskedInspect')` combines two things. The first is the token scope on an agent host (`read` < `logs` < `admin`; logs need `logs`, actions, top and unmasked inspect need `admin`). The second is `AGENT_SUPPORT`, a constant of what this central can do through an agent at all. Logs and actions are `false` until phases 4 and 5 of `PLAN-agent-hosts.md` land, so they are refused on every agent host whatever its scope, and those phases only flip the flag. It is a constant, not read from the agent's `/info` capabilities, because those say what the agent offers, not what this central version can use. An unknown scope (no contact yet) refuses everything scoped.
+
+The root turns it into `canAct`, `canTop` and `canLogs`, ANDing the central's own admin role where one applies, and passes them down as props. A host that cannot show logs loses the Logs tab (`visibleViewGroups`), the List row's Logs button, the detail panel's log preview and Log Viewer button, and the Activity tab's Logs buttons. `setView` and a `canLogs` watcher move away from a Logs view on such a host, so a saved default tab cannot strand the user there. The same reads the server enforces (a read token gets masked inspect, top is refused below `admin`) are the real guard; hiding is only so the UI does not offer what would fail.
+
+The scope comes from the `agent` facts that `GET /api/hosts` carries per host. They are empty until the central's first contact, so the poll re-reads the host list (memory only) until the scope is known, then stops.
+
+## Agent hosts in Settings
+
+**The Hosts tab's form is one component with a type switch (`lib/hostForm.js` holds the pure parts).** Docker CLI hosts keep their single `dockerHost` field. An agent host takes address, port (default 3000), HTTPS and a token, sent as separate fields so the server builds and validates the URL. The token input is write-only: an edit shows "token set" and a Replace button, and a blank token is left out of the request so the stored one stays. The type switch is disabled on edit because the server refuses a type change.
+
+Test connection before saving posts the form to `POST /api/settings/hosts/test`, which saves nothing. On an edit with no new token it sends the host id, and the server tests with the stored token. A successful test prints the agent version, engine and token scope. A failed one prints the server's text unchanged (rejected token, refused connection, version mismatch), so the admin sees what to fix. Changing any field clears the previous result, so a stale "Connected" never sits beside a different address.
+
+The Hosts tab shows an **API** badge where SSH hosts show **SSH**, and the host card adds the agent's version. The badge title carries the version too.
 
 ## Accessibility
 

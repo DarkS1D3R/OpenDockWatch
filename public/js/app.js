@@ -16,6 +16,7 @@ import { parseMemUsedBytes } from './format.js';
 import { scriptRunError } from './lib/containerRow.js';
 import { clearAllOpenPanes } from './lib/logsPersistence.js';
 import { seedMetricsHistory } from './lib/metricsBackfill.js';
+import { hostCan } from './lib/hostCapabilities.js';
 import { VIEW_GROUPS, STATE_FILTER_VIEWS, groupOf, viewForGroup } from './lib/viewGroups.js';
 import { loadLogTheme, applyLogTheme } from './lib/logTheme.js';
 import { loadLogFontSize, applyLogFontSize } from './lib/logFontSize.js';
@@ -207,9 +208,24 @@ const app = createApp({
     metricsContainer() {
       return this.containers.find((c) => c.id === this.metricsContainerId) || null;
     },
+    currentHost() {
+      return this.hosts.find((h) => h.id === this.selectedHostId) || null;
+    },
     currentHostName() {
-      const h = this.hosts.find((h) => h.id === this.selectedHostId);
-      return h ? h.name : '';
+      return this.currentHost ? this.currentHost.name : '';
+    },
+    // The central's role on top of what the host allows (an agent token's scope); see lib/hostCapabilities.js.
+    canAct() {
+      return this.isAdmin && hostCan(this.currentHost, 'actions');
+    },
+    canTop() {
+      return this.isAdmin && hostCan(this.currentHost, 'top');
+    },
+    canLogs() {
+      return hostCan(this.currentHost, 'logs');
+    },
+    visibleViewGroups() {
+      return this.canLogs ? this.viewGroups : this.viewGroups.filter((g) => g.id !== 'logs');
     },
     // Matches the server's countOpenAlerts: `=== null`, not falsiness, since resolved_at = 0
     // (from before resolution was tracked) counts as resolved there.
@@ -244,6 +260,12 @@ const app = createApp({
     // this only needs to close the sibling log viewer.
     selectedContainerId() {
       this.closeLogViewer();
+    },
+    // Switching to a host that cannot show logs must not leave the Logs tab or the log viewer open.
+    canLogs(can) {
+      if (can) return;
+      this.closeLogViewer();
+      if (this.view === 'logs') this.setView('list');
     },
   },
   async mounted() {
@@ -340,12 +362,24 @@ const app = createApp({
         // fetchDashboard swallows its own failure into containersError rather than throwing, so
         // the backoff reads that instead of relying on the catch below.
         this.pollFailures = this.containersError ? this.pollFailures + 1 : 0;
+        await this.refreshAgentFacts();
       } catch {
         this.pollFailures++;
       } finally {
         this.pollInFlight = false;
       }
       this.schedulePoll(this.nextPollDelay());
+    },
+    // An agent host's token scope is only known after the central's first contact, so the host list
+    // (memory only, no docker call) is re-read until it is.
+    async refreshAgentFacts() {
+      const h = this.currentHost;
+      if (!h || h.type !== 'agent' || (h.agent && h.agent.scope)) return;
+      try {
+        await this.loadHosts();
+      } catch {
+        /* the next poll tries again */
+      }
     },
     schedulePoll(delay) {
       if (this.pollStopped) return;
@@ -486,6 +520,8 @@ const app = createApp({
       await this.setView(viewForGroup(groupId, this.lastViewByGroup));
     },
     async setView(v) {
+      // A saved default or an old link can name Logs on a host that cannot show them.
+      if (v === 'logs' && !this.canLogs) v = 'list';
       this.view = v;
       const group = groupOf(v);
       if (group) this.lastViewByGroup = { ...this.lastViewByGroup, [group.id]: v };
@@ -532,6 +568,7 @@ const app = createApp({
       }
     },
     async doAction(container, action) {
+      if (!this.canAct) return;
       this.actionInFlight = { ...this.actionInFlight, [container.id]: action };
       try {
         await apiContainerAction(this.selectedHostId, container.id, action);
@@ -552,6 +589,7 @@ const app = createApp({
     // succeed - see server/composeGroup.js) are summarized into containersError rather than each
     // getting its own row, since this button covers everything in the project at once.
     async doGroupAction(groupName, action) {
+      if (!this.canAct) return;
       this.groupActionInFlight = { ...this.groupActionInFlight, [groupName]: action };
       const hostId = this.selectedHostId;
       try {
@@ -604,6 +642,7 @@ const app = createApp({
     // that one is for reading a container's logs *without* leaving List/Flow and losing the
     // selection, which is a different thing to ask for, not a second copy of this.
     async openLogsFor(id) {
+      if (!this.canLogs) return;
       this.settingsOpen = false;
       this.logsTabOpenId = id;
       await this.setView('logs');
@@ -628,6 +667,7 @@ const app = createApp({
       this.metricsContainerId = null;
     },
     openLogViewer() {
+      if (!this.canLogs) return;
       if (!this.selectedContainerId) return;
       this.logViewerOpen = true;
     },
@@ -673,7 +713,7 @@ const app = createApp({
         </select>
         <nav class="view-toggle" aria-label="Views">
           <button
-            v-for="g in viewGroups"
+            v-for="g in visibleViewGroups"
             :key="g.id"
             :class="{active: currentGroup && currentGroup.id === g.id}"
             :aria-current="currentGroup && currentGroup.id === g.id ? 'page' : null"
@@ -711,6 +751,7 @@ const app = createApp({
         :host-info="hostInfo"
         :host-name="currentHostName"
         :host-id="selectedHostId"
+        :agent="currentHost && currentHost.type === 'agent' ? currentHost.agent : null"
         :metrics-history="hostMetricsHistory"
         :disk-usage="diskUsage"
         :disk-usage-error="diskUsageError"
@@ -733,7 +774,8 @@ const app = createApp({
               :action-in-flight="actionInFlight"
               :group-action-in-flight="groupActionInFlight"
               :selected-container-id="selectedContainerId"
-              :is-admin="isAdmin"
+              :can-act="canAct"
+              :can-logs="canLogs"
               :host-mem-total-bytes="hostInfo ? hostInfo.memTotalBytes : null"
               @select="selectContainerById"
               @action="doAction"
@@ -768,6 +810,7 @@ const app = createApp({
             :alerts="alerts"
             :alert-action-error="alertActionError"
             :is-admin="isAdmin"
+            :can-logs="canLogs"
             :container-ids="containerIds"
             @open-logs="openLogsAt"
             @ack="ackAlertAction"
@@ -788,6 +831,9 @@ const app = createApp({
           :stats="stats"
           :host-id="selectedHostId"
           :is-admin="isAdmin"
+          :can-act="canAct"
+          :can-top="canTop"
+          :can-logs="canLogs"
           :action-in-flight="actionInFlight"
           @close="closeDetail"
           @action="doAction"

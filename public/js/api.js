@@ -352,6 +352,18 @@ export async function apiTestHost(id) {
   return jsonOrThrow(await apiFetch(`/api/settings/hosts/${id}/test`, { method: 'POST', timeoutMs: 30_000 }));
 }
 
+// Tests an agent address and token from the form before it is saved; the server writes nothing.
+export async function apiTestDraftHost(body) {
+  return jsonOrThrow(
+    await apiFetch('/api/settings/hosts/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      timeoutMs: 30_000,
+    })
+  );
+}
+
 export async function apiGetContainerRules() {
   return jsonOrThrow(await apiFetch('/api/settings/container-rules'));
 }

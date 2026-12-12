@@ -20,6 +20,11 @@ const router = express.Router();
 // Caps ?backfill on /dashboard - one indexed LIMIT query per running container, sqlite only.
 const MAX_SPARK_BACKFILL = 60;
 
+// What the UI needs to cap itself on an agent host: its type and the facts (version, token scope) the central last read.
+function agentFields(h) {
+  return h.type === 'agent' ? { type: 'agent', agent: agentClient.getFacts(h.id) } : { type: 'docker' };
+}
+
 // The collector already establishes reachability and hostname for every host every POLL_MS -
 // probing again per request meant a CLI spawn (and up to a 20s SSH timeout) per browser poll for
 // an answer already sitting in memory. Live probes are kept only before a host's first poll lands.
@@ -29,7 +34,7 @@ router.get('/hosts', async (req, res) => {
     hosts.map(async (h) => {
       const snapshot = metricsCollector.getSnapshot(h.id);
       if (snapshot && snapshot.ts) {
-        return { id: h.id, name: hostDisplayName(h, snapshot), reachable: snapshot.reachable };
+        return { id: h.id, name: hostDisplayName(h, snapshot), reachable: snapshot.reachable, ...agentFields(h) };
       }
       const reachable = await hostDriver.checkHost(h);
       let name = h.name;
@@ -42,7 +47,7 @@ router.get('/hosts', async (req, res) => {
           /* best-effort */
         }
       }
-      return { id: h.id, name: name || h.id, reachable };
+      return { id: h.id, name: name || h.id, reachable, ...agentFields(h) };
     })
   );
   res.json(results);

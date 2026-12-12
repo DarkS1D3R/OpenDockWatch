@@ -339,6 +339,85 @@ test.describe('Settings > Hosts with agent hosts', () => {
     assert.match(res.body.error, /connection refused/);
   });
 
+  test.describe('Test connection before saving', () => {
+    const DRAFT = '/api/settings/hosts/test';
+    const draft = (extra = {}) => ({
+      type: 'agent',
+      address: '127.0.0.1',
+      port: Number(new URL(agentUrl).port),
+      https: false,
+      token,
+      ...extra,
+    });
+    const snapshotFiles = () => ({ hosts: fs.readFileSync(HOSTS_PATH, 'utf8'), secrets: fs.existsSync(SECRETS_PATH) });
+
+    test('succeeds with the agent facts, and writes and remembers nothing', async () => {
+      const before = snapshotFiles();
+      const res = await adminSession.post(DRAFT).send(draft());
+      assert.equal(res.status, 200);
+      assert.equal(res.body.ok, true);
+      assert.equal(res.body.agent.scope, 'admin');
+      assert.equal(res.body.agent.apiVersion, 1);
+      assert.equal(res.body.agent.version, require('../package.json').version);
+      assert.ok(!JSON.stringify(res.body).includes(token));
+      assert.deepEqual(snapshotFiles(), before);
+      assert.equal(agentClient.getMeta('(draft)'), null, 'no connection state is kept for a draft');
+      assert.equal(metricsCollector.addHost.mock.callCount(), 0);
+    });
+
+    test('a saved host with no token typed is tested with its stored token', async () => {
+      await adminSession.post('/api/settings/hosts').send(body());
+      const res = await adminSession.post(DRAFT).send({ type: 'agent', id: 'edge-01' });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.agent.scope, 'admin');
+      assert.ok(!JSON.stringify(res.body).includes(token));
+    });
+
+    test('a new host with no token is refused', async () => {
+      const res = await adminSession.post(DRAFT).send(draft({ token: '' }));
+      assert.equal(res.status, 400);
+      assert.match(res.body.error, /token is required/);
+    });
+
+    test('an agent that rejects the token answers 401 text, without echoing the token', async () => {
+      const wrong = `odw_${'B'.repeat(43)}`;
+      const res = await adminSession.post(DRAFT).send(draft({ token: wrong }));
+      assert.equal(res.status, 502);
+      assert.match(res.body.error, /rejected the token \(401\)/);
+      assert.ok(!JSON.stringify(res.body).includes(wrong));
+    });
+
+    test('a refused connection says so', async () => {
+      const closed = http.createServer();
+      await new Promise((resolve) => closed.listen(0, '127.0.0.1', resolve));
+      const port = closed.address().port;
+      await new Promise((resolve) => closed.close(resolve));
+      const res = await adminSession.post(DRAFT).send(draft({ port }));
+      assert.equal(res.status, 502);
+      assert.match(res.body.error, /connection refused/);
+    });
+
+    test('invalid input is a 400 before any connection is tried', async () => {
+      for (const extra of [
+        { type: 'docker' },
+        { address: '' },
+        { port: 'abc' },
+        { token: 'nope' },
+        { token: 42 },
+        { agentUrl: 'ftp://x' },
+      ]) {
+        const res = await adminSession.post(DRAFT).send(draft(extra));
+        assert.equal(res.status, 400, JSON.stringify(extra));
+      }
+    });
+
+    test('a viewer gets 403 and nothing is tried or written', async () => {
+      const before = snapshotFiles();
+      assert.equal((await viewerSession.post(DRAFT).send(draft())).status, 403);
+      assert.deepEqual(snapshotFiles(), before);
+    });
+  });
+
   test('edit replaces the token only when one is sent, and cannot change the host type', async () => {
     await adminSession.post('/api/settings/hosts').send(body());
     const before = fs.readFileSync(SECRETS_PATH, 'utf8');
@@ -355,8 +434,33 @@ test.describe('Settings > Hosts with agent hosts', () => {
     res = await adminSession.put('/api/settings/hosts/edge-01').send({ type: 'docker', dockerHost: '' });
     assert.equal(res.status, 400);
     assert.match(res.body.error, /cannot change type/);
-    res = await adminSession.put('/api/settings/hosts/edge-01').send({ address: 'edge-09.example.com', port: 8443, https: true });
-    assert.equal(res.body.find((h) => h.id === 'edge-01').agentUrl, 'https://edge-09.example.com:8443');
+  });
+
+  test('a stored token is only sent to the address it was saved for', async () => {
+    await adminSession.post('/api/settings/hosts').send(body());
+    const secretsBefore = fs.readFileSync(SECRETS_PATH, 'utf8');
+    let hits = 0;
+    const sink = http.createServer((req, res) => {
+      hits += 1;
+      res.end('{}');
+    });
+    await new Promise((resolve) => sink.listen(0, '127.0.0.1', resolve));
+    const moved = { address: '127.0.0.1', port: sink.address().port, https: false };
+    try {
+      let res = await adminSession.post('/api/settings/hosts/test').send({ type: 'agent', id: 'edge-01', ...moved });
+      assert.equal(res.status, 400);
+      assert.match(res.body.error, /enter the token/);
+      res = await adminSession.put('/api/settings/hosts/edge-01').send(moved);
+      assert.equal(res.status, 400);
+      assert.equal(hits, 0, 'the new address received no request');
+      assert.equal(fs.readFileSync(SECRETS_PATH, 'utf8'), secretsBefore);
+      assert.equal(JSON.parse(fs.readFileSync(HOSTS_PATH, 'utf8')).find((h) => h.id === 'edge-01').agentUrl, agentUrl);
+      res = await adminSession.put('/api/settings/hosts/edge-01').send({ ...moved, token });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.find((h) => h.id === 'edge-01').agentUrl, `http://127.0.0.1:${moved.port}`);
+    } finally {
+      await new Promise((resolve) => sink.close(resolve));
+    }
   });
 
   test('removing the host removes its stored token', async () => {
