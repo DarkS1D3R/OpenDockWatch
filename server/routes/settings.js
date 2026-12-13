@@ -410,6 +410,24 @@ function addAgentHost(req, res, hosts) {
   res.json(publicHosts(updated));
 }
 
+// A failed edit save puts the old token back (or removes the new one): see docs/architecture/server.md#agent-host-tokens.
+function readStoredToken(hostId) {
+  try {
+    return { value: secrets.getToken(hostId) };
+  } catch {
+    return { value: null };
+  }
+}
+
+function restoreToken(hostId, value) {
+  try {
+    if (value === null) secrets.deleteToken(hostId);
+    else secrets.setToken(hostId, value);
+  } catch (err) {
+    logger.warn('settings.hosts.token_restore_failed', { host: hostId, error: err.message });
+  }
+}
+
 router.put('/settings/hosts/:id', requireAdmin, (req, res) => {
   const hosts = loadHosts();
   const idx = hosts.findIndex((h) => h.id === req.params.id);
@@ -422,6 +440,7 @@ router.put('/settings/hosts/:id', requireAdmin, (req, res) => {
     return res.status(400).json({ error: 'a host cannot change type; remove it and add it again' });
   }
   let updatedHost;
+  let previousToken = null; // set only once this edit has replaced the stored token
   if (wasAgent) {
     // No address fields means keep the current one; a token is only ever replaced, never cleared.
     const wantsAddress = body.agentUrl !== undefined || body.address !== undefined;
@@ -438,6 +457,7 @@ router.put('/settings/hosts/:id', requireAdmin, (req, res) => {
     if (insecure) return res.status(400).json({ error: insecure });
     if (hasToken) {
       try {
+        previousToken = readStoredToken(existing.id);
         secrets.setToken(existing.id, body.token);
       } catch (err) {
         return res.status(400).json({ error: err.message });
@@ -461,7 +481,12 @@ router.put('/settings/hosts/:id', requireAdmin, (req, res) => {
   }
   const updated = [...hosts];
   updated[idx] = updatedHost;
-  saveHosts(updated);
+  try {
+    saveHosts(updated);
+  } catch (err) {
+    if (previousToken !== null) restoreToken(existing.id, previousToken.value);
+    return res.status(500).json({ error: err.message });
+  }
   // Reconnect with the new config rather than trying to figure out exactly what changed.
   metricsCollector.removeHost(updatedHost.id);
   eventWatcher.removeHost(updatedHost.id);

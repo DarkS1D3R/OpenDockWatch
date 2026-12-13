@@ -503,6 +503,43 @@ test.describe('Settings > Hosts with agent hosts', () => {
     }
   });
 
+  test('a failed save on an edit leaves the old token and address, and starts nothing', async (t) => {
+    const secrets = require('../server/secrets');
+    await adminSession.post('/api/settings/hosts').send(body());
+    const hostsBefore = fs.readFileSync(HOSTS_PATH, 'utf8');
+    const startsBefore = metricsCollector.addHost.mock.callCount();
+    const realWrite = fs.writeFileSync;
+    t.mock.method(fs, 'writeFileSync', (file, ...rest) => {
+      if (file === HOSTS_PATH) throw new Error('read-only config dir');
+      return realWrite(file, ...rest);
+    });
+    const newToken = `odw_${'D'.repeat(43)}`;
+    const res = await adminSession.put('/api/settings/hosts/edge-01').send(body({ port: 4999, token: newToken }));
+    assert.equal(res.status, 500);
+    assert.match(res.body.error, /read-only config dir/);
+    assert.ok(!JSON.stringify(res.body).includes(newToken));
+    assert.equal(secrets.getToken('edge-01'), token, 'the old address still has its own token');
+    assert.equal(fs.readFileSync(HOSTS_PATH, 'utf8'), hostsBefore);
+    assert.equal(metricsCollector.addHost.mock.callCount(), startsBefore, 'the host was not restarted');
+    const noToken = await adminSession.put('/api/settings/hosts/edge-01').send({ name: 'Renamed' });
+    assert.equal(noToken.status, 500, 'a failed save answers 500 even when no token was replaced');
+    assert.equal(secrets.getToken('edge-01'), token);
+  });
+
+  test('a failed save with no readable old token removes the new one', async (t) => {
+    const secrets = require('../server/secrets');
+    await adminSession.post('/api/settings/hosts').send(body());
+    fs.rmSync(SECRETS_PATH, { force: true });
+    const realWrite = fs.writeFileSync;
+    t.mock.method(fs, 'writeFileSync', (file, ...rest) => {
+      if (file === HOSTS_PATH) throw new Error('disk full');
+      return realWrite(file, ...rest);
+    });
+    const res = await adminSession.put('/api/settings/hosts/edge-01').send(body({ port: 4999, token: `odw_${'E'.repeat(43)}` }));
+    assert.equal(res.status, 500);
+    assert.throws(() => secrets.getToken('edge-01'), /no token is stored/);
+  });
+
   test('removing the host removes its stored token', async () => {
     await adminSession.post('/api/settings/hosts').send(body());
     await adminSession.post('/api/settings/hosts').send(body({ id: 'edge-02' }));
