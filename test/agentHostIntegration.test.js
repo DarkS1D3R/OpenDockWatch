@@ -556,6 +556,44 @@ test.describe('Settings > Hosts with agent hosts', () => {
     assert.throws(() => secrets.getToken('edge-01'), /no token is stored/);
   });
 
+  test('a failed save on adding a docker host answers 500 and starts nothing', async (t) => {
+    const hostsBefore = fs.readFileSync(HOSTS_PATH, 'utf8');
+    const startsBefore = metricsCollector.addHost.mock.callCount();
+    const realWrite = fs.writeFileSync;
+    t.mock.method(fs, 'writeFileSync', (file, ...rest) => {
+      if (file === HOSTS_PATH) throw new Error('disk full');
+      return realWrite(file, ...rest);
+    });
+    const res = await adminSession.post('/api/settings/hosts').send({ id: 'plain-01', dockerHost: 'ssh://ops@plain-01' });
+    assert.equal(res.status, 500);
+    assert.match(res.body.error, /disk full/);
+    assert.equal(fs.readFileSync(HOSTS_PATH, 'utf8'), hostsBefore);
+    assert.equal(metricsCollector.addHost.mock.callCount(), startsBefore, 'the host was not started');
+    assert.equal(eventWatcher.addHost.mock.callCount(), startsBefore);
+  });
+
+  test('a failed save on removing a host keeps it running, its token and its alerts', async (t) => {
+    const secrets = require('../server/secrets');
+    await adminSession.post('/api/settings/hosts').send(body());
+    const hostsBefore = fs.readFileSync(HOSTS_PATH, 'utf8');
+    const removeMetrics = t.mock.method(metricsCollector, 'removeHost', () => {});
+    const removeEvents = t.mock.method(eventWatcher, 'removeHost', () => {});
+    const clearAlerts = t.mock.method(db, 'clearAlerts');
+    const realWrite = fs.writeFileSync;
+    t.mock.method(fs, 'writeFileSync', (file, ...rest) => {
+      if (file === HOSTS_PATH) throw new Error('read-only config dir');
+      return realWrite(file, ...rest);
+    });
+    const res = await adminSession.delete('/api/settings/hosts/edge-01');
+    assert.equal(res.status, 500);
+    assert.match(res.body.error, /read-only config dir/);
+    assert.equal(fs.readFileSync(HOSTS_PATH, 'utf8'), hostsBefore);
+    assert.equal(secrets.getToken('edge-01'), token, 'the token is still stored');
+    assert.equal(removeMetrics.mock.callCount(), 0);
+    assert.equal(removeEvents.mock.callCount(), 0);
+    assert.equal(clearAlerts.mock.callCount(), 0, 'its alerts were not cleared');
+  });
+
   test('removing the host removes its stored token', async () => {
     await adminSession.post('/api/settings/hosts').send(body());
     await adminSession.post('/api/settings/hosts').send(body({ id: 'edge-02' }));
