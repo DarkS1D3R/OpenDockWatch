@@ -46,8 +46,14 @@ Rules for changing `public/**`. Each rule below is a must-keep, and many are tes
 - Tree-mode pill labels wrap through `wrapPillLabel` with `height: 'label'`, never a fixed height. Never wrap the `id`, and filter on the unwrapped `search` field.
 - The `nodeHtmlLabel` templates escape `name`/`status`/`label`.
 
+## Host capabilities
+
+- Whether a host offers logs, actions, top or unmasked inspect comes only from `hostCan` in `lib/hostCapabilities.js`. Never test a host's `type` or `scope` in a template ([why](../docs/architecture/frontend.md#host-capabilities)).
+- An agent token field is write-only: never put a token in a prop, a response render or `localStorage` ([why](../docs/architecture/frontend.md#agent-hosts-in-settings)).
+
 ## Security and accessibility
 
+- A new API token's plaintext lives only in `SettingsApiTokens`'s `created` state and is cleared on dismiss or unmount; never store it ([why](../docs/architecture/frontend.md#api-tokens-tab)).
 - Logs reach the DOM through `v-html`, so no inline scripts or handlers: put scripts in files (CSP has no `'unsafe-inline'`).
 - `test/a11y.test.js` enforces four rules. A clickable non-button needs role, tabindex and keydown. A symbol-only button needs `aria-label`. An `active` button needs `aria-pressed`/`aria-current`/`aria-expanded`. Every field needs a label. Hide `.btn-label` visually, never with `display:none`. Mouse-only exemptions go in `CLICK_EXEMPT` with their keyboard route.
 

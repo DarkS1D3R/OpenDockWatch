@@ -1,6 +1,6 @@
 {
   "name": "opendockwatch",
-  "version": "2.9.6",
+  "version": "3.0.0",
   "description": "Simple Docker monitoring dashboard - list containers, start/stop/restart, live log tailing. Local + remote hosts over SSH.",
   "private": true,
   "license": "AGPL-3.0-or-later",
@@ -21,6 +21,7 @@
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
     "hash-password": "node scripts/hash-password.js",
+    "create-token": "node scripts/create-token.js",
     "screenshots": "node scripts/screenshots.js",
     "test": "node scripts/check-syntax.js && node --test --test-force-exit",
     "lint": "eslint .",

@@ -70,6 +70,9 @@ test('hostOverview', async (t) => {
       id: 'local',
       name: 'shop-01',
       remote: false,
+      type: 'docker',
+      agent: null,
+      insecure: false,
       engine: null,
       polled: true,
       reachable: true,
@@ -83,6 +86,14 @@ test('hostOverview', async (t) => {
       spark: null,
       status: 'ok',
     });
+  });
+
+  await t.test('an agent host reports its type, version and token scope', () => {
+    const agent = { version: '2.9.6', apiVersion: 1, scope: 'read', engine: 'docker', error: null };
+    const row = hostOverview({ host: { id: 'edge-01', type: 'agent' }, snapshot: snapshot(), agentFacts: agent });
+    assert.equal(row.type, 'agent');
+    assert.deepEqual(row.agent, agent);
+    assert.equal(row.remote, false, 'the SSH badge is for ssh:// hosts only');
   });
 
   await t.test('the spark series rides along for a reachable host and is dropped for pending or down', () => {
@@ -182,4 +193,10 @@ test('buildHostSpark', async (t) => {
     const { cpu } = buildHostSpark([row(last - 60 * 60_000, 9, 9), row(last + 60_000, 9, 9)], now);
     assert.ok(cpu.every((v) => v === null));
   });
+});
+
+test('an agent host reached over plain HTTP is flagged insecure, an https one is not', () => {
+  const row = (agentUrl) => hostOverview({ host: { id: 'edge-01', type: 'agent', agentUrl }, snapshot: null });
+  assert.equal(row('http://edge-01.example.com:3000').insecure, true);
+  assert.equal(row('https://edge-01.example.com:443').insecure, false);
 });

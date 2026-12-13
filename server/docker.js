@@ -218,6 +218,11 @@ async function getHostInfo(host) {
   return info;
 }
 
+// For agentClient, whose host info arrives over HTTP: fills the same cache getHostInfo does.
+function rememberHostInfo(hostId, info) {
+  hostInfoCache.set(hostId, { ts: Date.now(), info });
+}
+
 // The engine a host last reported, stale or not - it only changes if someone swaps the daemon.
 function hostEngine(hostId) {
   return hostInfoCache.get(hostId)?.info.engine || null;
@@ -546,6 +551,11 @@ async function getContainerStatus(host, id) {
   } catch {
     return null;
   }
+}
+
+// For agentClient: the hints the agent already worked out (shortId -> slug), replacing the host's set.
+function setIconHints(hostId, hints) {
+  iconHintsCache.set(hostId, { signature: 'agent', hints });
 }
 
 function iconHintFor(hostId, containerId) {
@@ -1321,8 +1331,15 @@ function mergeLogSearch(results, limit) {
   return { matches: all.slice(-limit), matched, truncated: matched > Math.min(all.length, limit), failed, timedOut };
 }
 
-function streamEvents(host) {
-  return spawn('docker', [...hostArgs(host), 'events', '--format', '{{json .}}']);
+// `since` (unix ms) becomes docker's fractional unix seconds. No option keeps the argv unchanged.
+function eventsArgs(host, { since } = {}) {
+  const args = [...hostArgs(host), 'events', '--format', '{{json .}}'];
+  if (Number.isFinite(since) && since > 0) args.push('--since', (since / 1000).toFixed(3));
+  return args;
+}
+
+function streamEvents(host, options) {
+  return spawn('docker', eventsArgs(host, options));
 }
 
 // The streaming form of `docker stats`: one long-lived process per host that reprints every
@@ -1493,6 +1510,7 @@ module.exports = {
   mergeLogSearch,
   LOG_TS_RE,
   streamEvents,
+  eventsArgs,
   streamStats,
   getStats,
   statsRowToSample,
@@ -1500,6 +1518,9 @@ module.exports = {
   getTopology,
   getTopologyMeta,
   refreshIconHints,
+  setIconHints,
+  rememberHostInfo,
+  manualEdges,
   iconOverrideFromLabel,
   urlFromLabel,
   iconHintFor,

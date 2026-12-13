@@ -29,7 +29,10 @@ function createRestartingWatcher({ logPrefix, spawnChild, wireChild, beforeResta
 
     child.on('spawn', () => {
       if (watchers.get(host.id) !== state) return;
-      logger.info(`${logPrefix}.stream.started`, { host: host.id, dockerHost: host.dockerHost || 'local' });
+      logger.info(`${logPrefix}.stream.started`, {
+        host: host.id,
+        dockerHost: host.dockerHost || (host.type === 'agent' ? 'agent' : 'local'),
+      });
       state.healthyTimer = setTimeout(() => {
         state.restartDelay = RESTART_BASE_DELAY_MS;
       }, HEALTHY_AFTER_MS);

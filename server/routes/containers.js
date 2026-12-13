@@ -1,6 +1,7 @@
 const express = require('express');
 const { requireAdmin } = require('../auth');
-const { streamLogs, downloadLogs, CONTAINER_ACTION_TIMEOUT_MS, MAX_QUEUE_WAIT_MS, LOG_TS_RE } = require('../docker');
+const { CONTAINER_ACTION_TIMEOUT_MS, MAX_QUEUE_WAIT_MS } = require('../docker');
+const hostDriver = require('../hostDriver');
 // The module object, not a destructured reference, for the calls the compose-group route and
 // performContainerAction make - test/index.test.js mocks them afterwards. See docs/architecture/server.md.
 const docker = require('../docker');
@@ -8,12 +9,15 @@ const db = require('../db');
 const logger = require('../logger');
 const metricsCollector = require('../metricsCollector');
 const { orderGroupLevels, mapLimit } = require('../composeGroup');
+const logQueries = require('../logQueries');
 const composeScripts = require('../composeScripts');
+const agentCompose = require('../agentCompose');
+const agentClient = require('../agentClient');
+const hosts = require('../hosts');
 const path = require('path');
 const {
   REQUEST_TIMEOUT_MS,
   tailParam,
-  intParam,
   requireHost,
   requireContainerId,
   requireContainerAction,
@@ -32,7 +36,7 @@ let openLogStreams = 0;
 // Shared by the single and compose-group routes so a group action writes the same audit_log row
 // and log-line pair - alerts.js's manual-stop suppression reads audit_log by ts. Never throws: a
 // failed action is a reportable {ok: false}, not an exception. See docs/architecture/server.md.
-async function performContainerAction(host, containerId, action, { username, containerName }) {
+async function performContainerAction(host, containerId, action, { username, containerName, actor }) {
   const logFields = { user: username, host: host.id, container: containerName || containerId };
   const startedAt = Date.now();
 
@@ -56,10 +60,9 @@ async function performContainerAction(host, containerId, action, { username, con
   logger.info(`container.${action}.requested`, logFields);
 
   try {
-    // Module object, not the destructured containerAction above - mockable for the same reason
-    // docker.listContainers/getTopologyMeta are, and metricsCollector.pollHost's own docker calls
-    // already go through the module object for the identical reason. See docs/architecture/server.md.
-    await docker.containerAction(host, containerId, action);
+    // Through hostDriver's module object, so tests can stub docker.containerAction and a later
+    // phase can route agent hosts elsewhere. See docs/architecture/server.md#host-driver.
+    await hostDriver.containerAction(host, containerId, action, { actor });
     db.updateAuditLogResult(auditId, 'ok', null);
     logger.info(`container.${action}`, { ...logFields, tookMs: Date.now() - startedAt });
     return { ok: true };
@@ -71,23 +74,22 @@ async function performContainerAction(host, containerId, action, { username, con
   }
 }
 
-router.post(
-  '/hosts/:hostId/containers/:id/:action',
-  requireAdmin,
-  requireHost,
-  requireContainerId,
-  requireContainerAction,
-  async (req, res) => {
-    const host = req.odwHost;
-    const snapshot = metricsCollector.getSnapshot(req.params.hostId);
-    const container = (snapshot?.containers || []).find((c) => c.id === req.params.id);
-    const result = await performContainerAction(host, req.params.id, req.params.action, {
-      username: req.session.username,
-      containerName: container ? container.name : null,
-    });
-    if (result.ok) return res.json({ ok: true });
-    dockerError(res, { stderr: result.error });
-  }
+// Shared by the UI route and the agent API's: the caller supplies the audit username and the central actor.
+async function handleContainerAction(req, res, { username, actor }) {
+  const host = req.odwHost;
+  const snapshot = metricsCollector.getSnapshot(host.id);
+  const container = (snapshot?.containers || []).find((c) => c.id === req.params.id);
+  const result = await performContainerAction(host, req.params.id, req.params.action, {
+    username,
+    actor,
+    containerName: container ? container.name : null,
+  });
+  if (result.ok) return res.json({ ok: true });
+  dockerError(res, { stderr: result.error });
+}
+
+router.post('/hosts/:hostId/containers/:id/:action', requireAdmin, requireHost, requireContainerId, requireContainerAction, (req, res) =>
+  handleContainerAction(req, res, { username: req.session.username, actor: req.session.username })
 );
 
 // Group actions are batch start/stop/restart, not real `docker compose up`/`down` - the compose
@@ -148,26 +150,29 @@ function startComposeScript(host, project, action, scriptPath, groupContainers, 
   });
 }
 
-router.post('/hosts/:hostId/compose/:project/:action', requireAdmin, requireHost, requireContainerAction, async (req, res) => {
+// Shared by the UI route and the agent API's. On an agent host the whole group is forwarded in one call.
+async function handleComposeGroup(req, res, { username }) {
   const host = req.odwHost;
   const { project } = req.params;
   const action = req.params.action;
 
   let containers;
   try {
-    containers = await docker.listContainers(host);
+    containers = await hostDriver.listContainers(host);
   } catch (err) {
     return dockerError(res, err);
   }
   const groupContainers = containers.filter((c) => c.composeProject === project);
   if (!groupContainers.length) return res.status(404).json({ error: 'no such compose project on this host' });
 
+  if (hosts.isAgentHost(host)) return forwardToAgent(req, res, { host, project, action, groupContainers, username });
+
   if (composeScripts.isRunning(host.id, project)) {
     return res.status(409).json({ error: `a script is still running for ${project}` });
   }
   const scriptPath = await composeScripts.resolveScript(composeScripts.scriptsDir(), host, project, action);
   if (scriptPath) {
-    const run = startComposeScript(host, project, action, scriptPath, groupContainers, req.session.username);
+    const run = startComposeScript(host, project, action, scriptPath, groupContainers, username);
     return res.status(202).json({ project, action, script: composeScripts.publicRun(run) });
   }
 
@@ -176,7 +181,7 @@ router.post('/hosts/:hostId/compose/:project/:action', requireAdmin, requireHost
   // back to one unordered level rather than failing the whole group action.
   let edges = [];
   try {
-    const meta = await docker.getTopologyMeta(host, containers);
+    const meta = await hostDriver.getTopologyMeta(host, containers);
     edges = docker.dependsOnEdges(containers, meta.dependsOnRaw);
   } catch (err) {
     logger.warn('compose_group.order.failed', { host: host.id, project, error: err.message });
@@ -200,19 +205,42 @@ router.post('/hosts/:hostId/compose/:project/:action', requireAdmin, requireHost
   for (const level of levels) {
     const settled = await mapLimit(level, COMPOSE_LEVEL_CONCURRENCY, async (id) => {
       const c = byId.get(id);
-      const outcome = await performContainerAction(host, id, action, { username: req.session.username, containerName: c.name });
+      const outcome = await performContainerAction(host, id, action, { username, containerName: c.name });
       return { containerId: id, containerName: c.name, ...outcome };
     });
     results.push(...settled);
   }
 
   res.json({ project, action, results });
-});
+}
+
+// A route-level branch, not a hostDriver function: the audit rows, script runs and ordering live in
+// this layer, so a driver form would have to reach back up into it. See server.md#actions-through-an-agent.
+async function forwardToAgent(req, res, { host, project, action, groupContainers, username }) {
+  armResponseTimeout(req, res, agentClient.composeTimeoutMs(groupContainers.length) + 5_000);
+  try {
+    const { status, body } = await agentCompose.forwardGroupAction({ host, project, action, groupContainers, username });
+    res.status(status).json(body);
+  } catch (err) {
+    // The agent's own refusals (a script already running, an unknown project) keep their status.
+    const status = err.status >= 400 && err.status < 500 && err.status !== 401 && err.status !== 403 ? err.status : 502;
+    res.status(status).json({ error: err.stderr || err.message });
+  }
+}
+
+router.post('/hosts/:hostId/compose/:project/:action', requireAdmin, requireHost, requireContainerAction, (req, res) =>
+  handleComposeGroup(req, res, { username: req.session.username })
+);
 
 // The last script run for a project, polled by the UI after a 202. Memory only. Admin only: script
 // output can carry anything the script prints.
-router.get('/hosts/:hostId/compose/:project/script/status', requireAdmin, requireHost, (req, res) => {
-  res.json({ run: composeScripts.getRun(req.odwHost.id, req.params.project) });
+router.get('/hosts/:hostId/compose/:project/script/status', requireAdmin, requireHost, async (req, res) => {
+  if (!hosts.isAgentHost(req.odwHost)) return res.json({ run: composeScripts.getRun(req.odwHost.id, req.params.project) });
+  try {
+    res.json({ run: await agentClient.composeScriptStatus(req.odwHost, req.params.project) });
+  } catch (err) {
+    dockerError(res, err);
+  }
 });
 
 router.get('/hosts/:hostId/containers/:id/logs', requireHost, requireContainerId, (req, res) => {
@@ -226,7 +254,7 @@ router.get('/hosts/:hostId/containers/:id/logs', requireHost, requireContainerId
   res.flushHeaders();
 
   const tail = tailParam(req.query.tail, 200);
-  const child = streamLogs(host, req.params.id, { tail });
+  const child = hostDriver.streamLogs(host, req.params.id, { tail });
   // Each of these is a `docker logs -f` child on the host *and* a held browser connection, and
   // the pair is the app's main way of running out of either. closedBy says which side ended it:
   // 'client' is a normal pane close or tab suspend, 'child' is docker exiting under us.
@@ -293,54 +321,29 @@ router.get('/hosts/:hostId/containers/:id/logs', requireHost, requireContainerId
   req.on('close', () => cleanup('client'));
 });
 
-// The most the history route returns per call; the viewer asks for LOG_PAGE_LINES (10000).
-const MAX_HISTORY_LIMIT = 20_000;
-
 // A page of lines older than `before` or newer than `after` (a timestamp the viewer holds), so
 // "All" can page both ways through a sliding window. `more` is false once a page comes back short.
 router.get('/hosts/:hostId/containers/:id/logs/history', requireHost, requireContainerId, async (req, res) => {
-  const { before, after } = req.query;
-  if ((before === undefined) === (after === undefined)) return res.status(400).json({ error: 'give exactly one of before or after' });
-  const cursor = String(before === undefined ? after : before);
-  if (!LOG_TS_RE.test(`${cursor} `)) return res.status(400).json({ error: 'cursor must be a docker log timestamp' });
-  const limit = intParam(req.query.limit, 10_000, MAX_HISTORY_LIMIT) || 10_000;
+  const parsed = logQueries.parseHistoryQuery(req.query);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
   try {
-    const page =
-      before === undefined
-        ? await docker.getLogsAfter(req.odwHost, req.params.id, { after: cursor, limit })
-        : await docker.getLogsBefore(req.odwHost, req.params.id, { before: cursor, limit });
-    res.json(page);
+    res.json(await logQueries.readHistory(req.odwHost, req.params.id, parsed));
   } catch (err) {
     dockerError(res, err);
   }
 });
 
-// Compose-wide log search: one `docker logs --since` scan per container, LOG_SEARCH_CONCURRENCY at a
-// time, sharing one deadline that stays inside REQUEST_TIMEOUT_MS even after a MAX_QUEUE_WAIT_MS wait
-// for a slot - so the route always answers, slow containers flagged as timed out. See docs/architecture/server.md.
-const LOG_SEARCH_CONCURRENCY = 3;
-const LOG_SEARCH_DEADLINE_MS = 30_000;
-const LOG_SEARCH_MAX_QUERY = 200;
-const LOG_SEARCH_MAX_MINUTES = 7 * 24 * 60;
-const LOG_SEARCH_MAX_LIMIT = 2000;
-// App-wide, not per user: each search can hold LOG_SEARCH_CONCURRENCY of docker.js's MAX_CONCURRENT
-// slots for its whole deadline, and a viewer may search - unbounded, a few would starve every poll.
-const LOG_SEARCH_MAX_ACTIVE = 2;
-let activeSearches = 0;
-
+// Compose-wide log search: one `docker logs --since` scan per container, a few at a time under one
+// deadline inside REQUEST_TIMEOUT_MS, slow containers flagged as timed out. See docs/architecture/server.md.
 router.get('/hosts/:hostId/compose/:project/logs/search', requireHost, async (req, res) => {
   const host = req.odwHost;
   const { project } = req.params;
-  const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-  if (!query) return res.status(400).json({ error: 'q is required' });
-  if (query.length > LOG_SEARCH_MAX_QUERY) return res.status(400).json({ error: `q must be at most ${LOG_SEARCH_MAX_QUERY} characters` });
-  const sinceMinutes = intParam(req.query.sinceMinutes, 60, LOG_SEARCH_MAX_MINUTES) || 60;
-  const limit = intParam(req.query.limit, 500, LOG_SEARCH_MAX_LIMIT) || 500;
-  if (activeSearches >= LOG_SEARCH_MAX_ACTIVE) {
+  const parsed = logQueries.parseSearchQuery(req.query);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  if (!logQueries.startSearch()) {
     return res.status(429).json({ error: 'Another log search is still running - try again in a few seconds' });
   }
 
-  activeSearches += 1;
   try {
     // The collector's list when it has one (it is `ps -a` too, so stopped containers are in it);
     // a live call only before the first poll, or while the host is down and the call will say why.
@@ -348,7 +351,7 @@ router.get('/hosts/:hostId/compose/:project/logs/search', requireHost, async (re
     let containers = snapshot && snapshot.statsTs ? snapshot.containers : null;
     if (!containers) {
       try {
-        containers = await docker.listContainers(host);
+        containers = await hostDriver.listContainers(host);
       } catch (err) {
         return dockerError(res, err);
       }
@@ -358,20 +361,17 @@ router.get('/hosts/:hostId/compose/:project/logs/search', requireHost, async (re
 
     // Same audit reasoning as logs.download: this reads log content across a whole project. The query
     // itself stays out - it is often a request id or an email address pulled from the logs.
-    logger.info('logs.search', { host: host.id, project, containers: group.length, sinceMinutes, user: req.session.username });
-    const since = new Date(Date.now() - sinceMinutes * 60_000).toISOString();
-    const deadline = Date.now() + LOG_SEARCH_DEADLINE_MS;
-    const results = await mapLimit(group, LOG_SEARCH_CONCURRENCY, async (c) => {
-      const base = { containerId: c.id, containerName: c.name };
-      try {
-        return { ...base, ...(await docker.searchLogs(host, c.id, { since, query, limit, deadline })) };
-      } catch (err) {
-        return { ...base, error: err.stderr || err.message };
-      }
+    logger.info('logs.search', {
+      host: host.id,
+      project,
+      containers: group.length,
+      sinceMinutes: parsed.sinceMinutes,
+      user: req.session.username,
     });
-    res.json({ project, query, sinceMinutes, searched: group.length, ...docker.mergeLogSearch(results, limit) });
+    const found = await logQueries.searchGroup(host, group, parsed);
+    res.json({ project, query: parsed.query, sinceMinutes: parsed.sinceMinutes, ...found });
   } finally {
-    activeSearches -= 1;
+    logQueries.endSearch();
   }
 });
 
@@ -382,7 +382,7 @@ router.get('/hosts/:hostId/containers/:id/logs/download', requireHost, requireCo
   // Container logs routinely carry secrets and customer data, so who exported them and when is
   // audit material, not just diagnostics - the same reason container.start/stop is logged.
   logger.info('logs.download', { host: host.id, container: req.params.id, tail, user: req.session.username });
-  const child = downloadLogs(host, req.params.id, { tail });
+  const child = hostDriver.downloadLogs(host, req.params.id, { tail });
 
   const safeName = (s) => s.replace(/[^a-zA-Z0-9_.-]/g, '_');
   res.set({
@@ -410,4 +410,4 @@ router.get('/hosts/:hostId/containers/:id/logs/download', requireHost, requireCo
   req.on('close', () => child.kill());
 });
 
-module.exports = { router, getOpenLogStreams: () => openLogStreams };
+module.exports = { router, getOpenLogStreams: () => openLogStreams, handleContainerAction, handleComposeGroup };

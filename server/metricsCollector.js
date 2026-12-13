@@ -1,9 +1,11 @@
-const { loadHosts } = require('./hosts');
+const { loadHosts, isAgentHost } = require('./hosts');
 // Everything pollHost shells out with goes through the module object rather than a destructured
 // binding, so test/metricsCollector.test.js can swap it for a stub and drive the reachability
 // branches - which now depend on which of these calls fail - without a docker daemon. The pure
 // helpers below have nothing to mock and stay destructured.
 const docker = require('./docker');
+const hostDriver = require('./hostDriver');
+const agentClient = require('./agentClient');
 const { parseMemUsedBytes, computeIoRates, containerCounts, forgetHost: forgetDockerHost } = require('./docker');
 const statsWatcher = require('./statsWatcher');
 const hostUsage = require('./hostUsage');
@@ -128,7 +130,7 @@ async function pollHost(host) {
   // Sampled here rather than inside the reachable/hostInfo block below since it doesn't touch
   // Docker at all - null for a remote host (hostUsage.js). Persisted into the same host_metrics
   // row as the Docker cpuPercent/memUsedBytes so one history fetch covers both, server-persisted.
-  const localSystemUsage = docker.isSshHost(host) ? null : sampleLocalSystemUsage(host.id);
+  const localSystemUsage = docker.isSshHost(host) || isAgentHost(host) ? null : sampleLocalSystemUsage(host.id);
 
   // Keep serving the previous poll's containers/stats/hostInfo until fresh values are ready,
   // rather than clearing them up front - the docker calls below take a noticeable fraction of a
@@ -151,7 +153,7 @@ async function pollHost(host) {
   // answer for free. The asymmetry is the point: against a host that *is* down, one probe failing
   // fast is cheaper than three calls each waiting out their own timeout, so the probe stays for
   // exactly that case and a host stuck offline never advances past this line.
-  if (!wasReachable && !(await docker.checkHost(host))) {
+  if (!wasReachable && !(await hostDriver.checkHost(host))) {
     markUnreachable(snapshot, host, wasReachable);
     return;
   }
@@ -168,9 +170,9 @@ async function pollHost(host) {
   // poll on a host that is demonstrably still answering, and firing host_unreachable for that
   // would be a worse answer than the probe this replaced used to give.
   const results = await Promise.allSettled([
-    docker.listContainers(host),
-    streamed || docker.getStats(host),
-    cachedInfo || docker.getHostInfo(host),
+    hostDriver.listContainers(host),
+    streamed || hostDriver.getStats(host),
+    cachedInfo || hostDriver.getHostInfo(host),
   ]);
   const failure = results.find((r) => r.status === 'rejected');
 
@@ -210,10 +212,10 @@ async function pollHost(host) {
     snapshot.hostInfo = hostInfo;
     // Not awaited: an inspect only when the container set changed, and a missing hint only costs a
     // badge its runtime logo for one poll - never worth delaying or failing the poll over.
-    docker.refreshIconHints(host, containers).catch(() => {});
+    hostDriver.refreshIconHints(host, containers).catch(() => {});
     // Podman only, same not-awaited shape: health its list and events leave out. See docs/architecture/server.md.
     const byId = new Map(containers.map((c) => [c.id, c]));
-    docker
+    hostDriver
       .refreshPodmanHealth(host, containers, ({ id, status }) => {
         if (byId.has(id)) eventWatcher.ingestEvent(eventWatcher.healthTransitionEvent(host, byId.get(id), status));
       })
@@ -335,7 +337,7 @@ async function pollDiskUsage(host, diskState) {
   if (!snapshot || !snapshot.reachable) return;
   const startedAt = Date.now();
   try {
-    snapshot.diskUsage = await docker.getDiskUsage(host);
+    snapshot.diskUsage = await hostDriver.getDiskUsage(host);
     snapshot.diskUsageError = null;
     diskState.lastDurationMs = Date.now() - startedAt;
     if (diskState.failures > 0) {
@@ -411,7 +413,11 @@ function scheduleDiskPolling(host, diskState) {
 // removeHost+addHost) host is monitored right away instead of needing a process restart.
 function addHost(host) {
   if (hostStates.has(host.id)) return;
-  logger.info('metrics.host.watching', { host: host.id, dockerHost: host.dockerHost || 'local', pollMs: POLL_MS });
+  logger.info('metrics.host.watching', {
+    host: host.id,
+    dockerHost: host.dockerHost || (isAgentHost(host) ? 'agent' : 'local'),
+    pollMs: POLL_MS,
+  });
   const pollState = { stopped: false, timer: null };
   const diskState = { stopped: false, timer: null, failures: 0, lastDurationMs: 0 };
   hostStates.set(host.id, { pollState, diskState });
@@ -438,6 +444,7 @@ function removeHost(hostId) {
   statsWatcher.removeHost(hostId);
   alerts.forgetHost(hostId);
   forgetDockerHost(hostId);
+  agentClient.forgetHost(hostId);
   logger.info('metrics.host.stopped', { host: hostId });
 }
 

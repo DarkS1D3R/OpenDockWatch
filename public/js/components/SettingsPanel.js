@@ -5,10 +5,11 @@ import SettingsContainerRules from './SettingsContainerRules.js';
 import SettingsHosts from './SettingsHosts.js';
 import SettingsAppearance from './SettingsAppearance.js';
 import SettingsAudit from './SettingsAudit.js';
+import SettingsApiTokens from './SettingsApiTokens.js';
 import { rememberFocus, modalOpenAbove } from '../lib/focus.js';
 
 // The Settings panel: a tab strip over independent sections, each owning its own data/fetch
-// (General/Webhook/Thresholds/ContainerRules/Hosts/Appearance/Audit - see those files). The Alerts
+// (General/Webhook/Thresholds/ContainerRules/Hosts/Appearance/Audit/ApiTokens - see those files). The Alerts
 // tab stacks Webhook, Thresholds and Container Rules, each still saving on its own. v-if, not v-show,
 // per tab: each child is a cheap admin-only GET-config panel with no stream to preserve across a
 // switch, so remounting fresh keeps data always-current (e.g. add a host, then flip to Container
@@ -24,6 +25,7 @@ export default {
     SettingsHosts,
     SettingsAppearance,
     SettingsAudit,
+    SettingsApiTokens,
   },
   emits: ['close', 'hosts-changed', 'default-view-changed'],
   data() {
@@ -57,6 +59,7 @@ export default {
         <button :class="{active: activeTab==='hosts'}" :aria-current="activeTab==='hosts' ? 'true' : null" @click="activeTab='hosts'">Hosts</button>
         <button :class="{active: activeTab==='appearance'}" :aria-current="activeTab==='appearance' ? 'true' : null" @click="activeTab='appearance'">Appearance</button>
         <button :class="{active: activeTab==='audit'}" :aria-current="activeTab==='audit' ? 'true' : null" @click="activeTab='audit'">Audit log</button>
+        <button :class="{active: activeTab==='tokens'}" :aria-current="activeTab==='tokens' ? 'true' : null" @click="activeTab='tokens'">API tokens</button>
       </div>
       <div class="detail-body">
         <settings-general v-if="activeTab==='general'" @default-view-changed="$emit('default-view-changed', $event)"></settings-general>
@@ -77,6 +80,7 @@ export default {
         <settings-hosts v-if="activeTab==='hosts'" @hosts-changed="$emit('hosts-changed')"></settings-hosts>
         <settings-appearance v-if="activeTab==='appearance'"></settings-appearance>
         <settings-audit v-if="activeTab==='audit'"></settings-audit>
+        <settings-api-tokens v-if="activeTab==='tokens'"></settings-api-tokens>
       </div>
     </aside>
   `,

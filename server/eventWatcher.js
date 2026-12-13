@@ -3,13 +3,20 @@ const { loadHosts } = require('./hosts');
 // test/eventWatcher.test.js swaps it for a fake to drive the restart paths without a daemon. Same
 // reason statsWatcher and metricsCollector reach docker.js that way.
 const docker = require('./docker');
+const hostDriver = require('./hostDriver');
 const db = require('./db');
 const alerts = require('./alerts');
 const logger = require('./logger');
+const { EventEmitter } = require('events');
 const { Broadcaster } = require('./sse');
 const { createRestartingWatcher } = require('./restartingWatcher');
 
 const broadcaster = new Broadcaster();
+
+// Health transitions the collector synthesizes for Podman, republished per host so the agent API's
+// event stream can carry them (docs/architecture/server.md#agent-api). Channel: `host:<id>`.
+const synthesizedEvents = new EventEmitter();
+synthesizedEvents.setMaxListeners(0);
 
 // Podman's own steps around every start and exit (init, cleanup), and its one `exec` event for what
 // Docker reports as the exec_* trio. Podman names Docker's `destroy` `remove`.
@@ -80,6 +87,13 @@ function ingestEvent(event) {
   } catch (err) {
     logger.error('events.handle.failed', { host: event.hostId, action: event.action, error: err.message });
   }
+  if (event.raw && event.raw.synthesized) {
+    try {
+      synthesizedEvents.emit(`host:${event.hostId}`, event);
+    } catch (err) {
+      logger.error('events.synthesized.failed', { host: event.hostId, error: err.message });
+    }
+  }
 }
 
 // The restart/backoff/teardown machinery below is shared with statsWatcher.js via
@@ -87,7 +101,7 @@ function ingestEvent(event) {
 // lives here: spawning it and parsing its stdout into ingestEvent calls.
 const watcher = createRestartingWatcher({
   logPrefix: 'events',
-  spawnChild: (host) => docker.streamEvents(host),
+  spawnChild: (host) => hostDriver.streamEvents(host),
   wireChild: (state, child, host) => {
     let buffer = '';
     child.stdout.on('data', (chunk) => {
@@ -100,7 +114,7 @@ const watcher = createRestartingWatcher({
         const event = parseEventLine(trimmed, host);
         if (!event) continue;
         // A bare health event or a (re)start only tells the collector to re-read health on its next
-        // poll (docker.refreshPodmanHealth), which ingests the real transition. Docker hosts ignore it.
+        // poll (hostDriver.refreshPodmanHealth), which ingests the real transition. Docker hosts ignore it.
         if (isBareHealthEvent(event) || event.action === 'start') docker.markHealthDirty(host.id);
         if (!isBareHealthEvent(event)) ingestEvent(event);
       }
@@ -131,7 +145,7 @@ function stop() {
   watcher.stop();
 }
 
-// A health change docker.refreshPodmanHealth found, ingested as the event Docker would have sent.
+// A health change hostDriver.refreshPodmanHealth found, ingested as the event Docker would have sent.
 function healthTransitionEvent(host, container, status, ts = Date.now()) {
   const action = `health_status: ${status}`;
   return {
@@ -156,6 +170,7 @@ module.exports = {
   addHost,
   removeHost,
   broadcaster,
+  synthesizedEvents,
   parseEventLine,
   isBareHealthEvent,
   healthTransitionEvent,

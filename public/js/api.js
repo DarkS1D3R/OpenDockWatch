@@ -71,8 +71,10 @@ export async function apiGetContainers(hostId, { fresh = false } = {}) {
 // the server already holds in memory. Four serial fetches per cycle spent four round trips and
 // four of the browser's ~6 connections on it; see docs/architecture/frontend.md. Topology stays separate (it can
 // shell out) and the caller runs it alongside this one rather than after it.
-export async function apiGetDashboard(hostId) {
-  return jsonOrThrow(await apiFetch(`/api/hosts/${hostId}/dashboard`));
+// backfill > 0 also asks for that many recent samples per running container (containerMetricsRecent).
+export async function apiGetDashboard(hostId, backfill = 0) {
+  const query = backfill > 0 ? `?backfill=${backfill}` : '';
+  return jsonOrThrow(await apiFetch(`/api/hosts/${hostId}/dashboard${query}`));
 }
 
 export async function apiGetTopology(hostId) {
@@ -350,6 +352,18 @@ export async function apiTestHost(id) {
   return jsonOrThrow(await apiFetch(`/api/settings/hosts/${id}/test`, { method: 'POST', timeoutMs: 30_000 }));
 }
 
+// Tests an agent address and token from the form before it is saved; the server writes nothing.
+export async function apiTestDraftHost(body) {
+  return jsonOrThrow(
+    await apiFetch('/api/settings/hosts/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      timeoutMs: 30_000,
+    })
+  );
+}
+
 export async function apiGetContainerRules() {
   return jsonOrThrow(await apiFetch('/api/settings/container-rules'));
 }
@@ -386,4 +400,23 @@ export async function apiReorderContainerRules(orderedIds) {
       body: JSON.stringify({ orderedIds }),
     })
   );
+}
+
+export async function apiGetApiTokens() {
+  return jsonOrThrow(await apiFetch('/api/api-tokens'));
+}
+
+// The only response that ever carries a token's plaintext.
+export async function apiCreateApiToken({ name, scope }) {
+  return jsonOrThrow(
+    await apiFetch('/api/api-tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, scope }),
+    })
+  );
+}
+
+export async function apiRevokeApiToken(id) {
+  return jsonOrThrow(await apiFetch(`/api/api-tokens/${id}/revoke`, { method: 'POST' }));
 }

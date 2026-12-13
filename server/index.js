@@ -22,16 +22,43 @@ const imageUpdates = require('./imageUpdates');
 const statsWatcher = require('./statsWatcher');
 const prometheus = require('./prometheus');
 const { createWatchdog } = require('./watchdog');
-const { REQUEST_TIMEOUT_MS, STREAMING_PATH_RE, requestTimeout, requireHost, loggableUrl } = require('./routes/middleware');
+const { REQUEST_TIMEOUT_MS, isStreamingPath, requestTimeout, requireHost, loggableUrl } = require('./routes/middleware');
 const { getOpenLogStreams, router: containerRoutes } = require('./routes/containers');
 const { router: settingsRoutes } = require('./routes/settings');
 const sessionRoutes = require('./routes/session');
 const hostDataRoutes = require('./routes/hostData');
 const activityRoutes = require('./routes/activity');
+const apiTokenRoutes = require('./routes/apiTokens');
+const agentRoutes = require('./routes/agent');
+const agentEvents = require('./agentEvents');
+const agentLogs = require('./agentLogs');
 const { version: appVersion } = require('../package.json');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+// AGENT_PORT moves the agent API to its own plain-HTTP listener (docs/architecture/server.md#agent-port).
+// A bad value throws, so a typo can never silently leave the agent on the UI port.
+function parseAgentListener(env) {
+  if (env.AGENT_ENABLED !== 'true' || !env.AGENT_PORT) return null;
+  const raw = String(env.AGENT_PORT).trim();
+  const port = Number(raw);
+  if (!/^\d{1,5}$/.test(raw) || port < 1 || port > 65535)
+    throw new Error(`AGENT_PORT must be a whole number from 1 to 65535 (got "${raw}")`);
+  if (port === Number(PORT)) throw new Error('AGENT_PORT must differ from PORT; leave it unset to serve the agent API on the main port');
+  return { port, bind: env.AGENT_BIND || undefined };
+}
+const agentListener = parseAgentListener(process.env);
+
+// AGENT_ONLY drops the whole UI side (docs/architecture/server.md#agent-only-mode). It needs the agent
+// API, or the process would serve nothing: refuse to start rather than imply AGENT_ENABLED.
+function parseAgentOnly(env) {
+  if (env.AGENT_ONLY !== 'true') return false;
+  if (env.AGENT_ENABLED !== 'true')
+    throw new Error('AGENT_ONLY=true needs AGENT_ENABLED=true: without the agent API there is nothing to serve');
+  return true;
+}
+const AGENT_ONLY = parseAgentOnly(process.env);
 
 const watchdog = createWatchdog({
   getLastPollCompletedTs: metricsCollector.getLastPollCompletedTs,
@@ -89,7 +116,7 @@ function clientErrorStatus(code) {
   return code === 'ERR_HTTP_REQUEST_TIMEOUT' ? '408 Request Timeout' : '400 Bad Request';
 }
 
-if (!process.env.SESSION_SECRET) {
+if (!AGENT_ONLY && !process.env.SESSION_SECRET) {
   logger.warn('config.session_secret.missing', { hint: 'using an insecure default - set SESSION_SECRET in .env' });
 }
 
@@ -148,6 +175,10 @@ const SLOW_ROUTE_OVERRIDES = [
   { re: /\/compose\/[^/]+\/logs\/search$/, ms: REQUEST_TIMEOUT_MS },
   { re: /\/containers\/[^/]+\/(start|stop|restart)$/, ms: CONTAINER_ACTION_TIMEOUT_MS },
   { re: /\/disk-usage(\/images)?$/, ms: DISK_USAGE_TIMEOUT_MS },
+  { re: /^\/api\/agent\/v1\/containers\/[^/]+\/(start|stop|restart)$/, ms: CONTAINER_ACTION_TIMEOUT_MS },
+  { re: /^\/api\/agent\/v1\/compose\/[^/]+\/(start|stop|restart)$/, ms: REQUEST_TIMEOUT_MS },
+  { re: /^\/api\/agent\/v1\/(inventory\/df|networks)$/, ms: REQUEST_TIMEOUT_MS },
+  { re: /^\/api\/agent\/v1\/containers\/[^/]+\/logs\/search$/, ms: REQUEST_TIMEOUT_MS },
 ];
 
 function slowThresholdFor(path) {
@@ -155,11 +186,11 @@ function slowThresholdFor(path) {
   return override ? override.ms : SLOW_REQUEST_MS;
 }
 
-app.use((req, res, next) => {
+function logSlowRequests(req, res, next) {
   // SSE routes are held open by design (see the connection-budget section of docs/architecture/server.md) - logging
   // one every time a log/event stream finally closes after minutes or hours would be noise, not
   // signal, and those already get their own open/close pair with heldSec.
-  if (STREAMING_PATH_RE.test(req.path)) return next();
+  if (isStreamingPath(req.path)) return next();
   const startedAt = Date.now();
   const threshold = slowThresholdFor(req.path);
   res.on('finish', () => {
@@ -169,135 +200,149 @@ app.use((req, res, next) => {
     }
   });
   next();
-});
+}
+app.use(logSlowRequests);
 
 app.use(express.json());
-app.use(
-  session({
-    store: new SqliteStore({
-      client: db.client,
-      expired: { clear: true, intervalMs: 15 * 60 * 1000 },
-    }),
-    secret: process.env.SESSION_SECRET || 'insecure-dev-secret',
-    resave: false,
-    saveUninitialized: false,
-    cookie: { httpOnly: true, sameSite: 'lax', secure: 'auto', maxAge: 8 * 60 * 60 * 1000 },
-  })
-);
+if (!AGENT_ONLY) {
+  app.use(
+    session({
+      store: new SqliteStore({
+        client: db.client,
+        expired: { clear: true, intervalMs: 15 * 60 * 1000 },
+      }),
+      secret: process.env.SESSION_SECRET || 'insecure-dev-secret',
+      resave: false,
+      saveUninitialized: false,
+      cookie: { httpOnly: true, sameSite: 'lax', secure: 'auto', maxAge: 8 * 60 * 60 * 1000 },
+    })
+  );
+}
 
-const PUBLIC_DIR = path.join(__dirname, '../public');
+// Everything in this block is the UI and its session login; AGENT_ONLY never mounts it.
+if (!AGENT_ONLY) {
+  const PUBLIC_DIR = path.join(__dirname, '../public');
 
-// There is no build step, so a page load is ~44 separate requests: 35 ES modules, 7 vendor
-// scripts, the stylesheet and the logo. express.static's defaults gave every one of them an ETag
-// and no max-age, which means 44 conditional round trips on every navigation - all answering 304,
-// all still costing a turn of the browser's ~6-connection budget, on the same origin whose SSE
-// streams are already holding some of it open.
-//
-// So assets are mounted twice. The version-pinned prefix can be cached forever because the URL
-// itself changes on every release - and crucially that works for the *whole module graph* without
-// touching a single import: a relative `import './format.js'` resolves against the importing
-// module's own URL, so pointing index.html at /assets/v<version>/js/app.js pulls all 35 in under
-// the same prefix. A query string (?v=) could not do that - the imports would not carry it.
-//
-// The prefix carries a content hash as well as the version: a from-source rebuild between releases
-// keeps the version, and with it alone the browser served the previous build's CSS for a year.
-function hashPublicDir() {
-  const hash = crypto.createHash('sha256');
-  const walk = (dir) => {
-    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else hash.update(path.relative(PUBLIC_DIR, full)).update(fs.readFileSync(full));
+  // There is no build step, so a page load is ~44 separate requests: 35 ES modules, 7 vendor
+  // scripts, the stylesheet and the logo. express.static's defaults gave every one of them an ETag
+  // and no max-age, which means 44 conditional round trips on every navigation - all answering 304,
+  // all still costing a turn of the browser's ~6-connection budget, on the same origin whose SSE
+  // streams are already holding some of it open.
+  //
+  // So assets are mounted twice. The version-pinned prefix can be cached forever because the URL
+  // itself changes on every release - and crucially that works for the *whole module graph* without
+  // touching a single import: a relative `import './format.js'` resolves against the importing
+  // module's own URL, so pointing index.html at /assets/v<version>/js/app.js pulls all 35 in under
+  // the same prefix. A query string (?v=) could not do that - the imports would not carry it.
+  //
+  // The prefix carries a content hash as well as the version: a from-source rebuild between releases
+  // keeps the version, and with it alone the browser served the previous build's CSS for a year.
+  function hashPublicDir() {
+    const hash = crypto.createHash('sha256');
+    const walk = (dir) => {
+      const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else hash.update(path.relative(PUBLIC_DIR, full)).update(fs.readFileSync(full));
+      }
+    };
+    walk(PUBLIC_DIR);
+    return hash.digest('hex').slice(0, 10);
+  }
+
+  // Fixed at boot in production (the image's files can't change). Elsewhere sendPage re-hashes per
+  // page load, since `npm run dev` doesn't restart on a public/ edit and a stale tag would pin it.
+  const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+  let assetTag = `v${appVersion}-${hashPublicDir()}`;
+  // public/ holds developer notes (CLAUDE.md) next to the files the browser needs, and /assets is
+  // served without auth. No browser asset is markdown, so refuse it rather than ship docs to clients.
+  app.use('/assets', (req, res, next) => (/\.md$/i.test(req.path) ? res.sendStatus(404) : next()));
+  const pinnedAssets = express.static(PUBLIC_DIR, { index: false, immutable: true, maxAge: '365d' });
+  app.use('/assets/:tag', (req, res, next) => (req.params.tag === assetTag ? pinnedAssets(req, res, next) : next()));
+
+  // The bare mount stays for two reasons: anything referencing /assets/… directly rather than
+  // through the HTML (app.js's template has the logo), and a browser still holding a cached
+  // index.html from the previous release, which must keep working rather than 404 its way to a
+  // blank page. Its max-age is short - enough to stop re-validating on every navigation within a
+  // session, short enough that a deploy is picked up without a hard refresh.
+  app.use('/assets', express.static(PUBLIC_DIR, { index: false, maxAge: '5m' }));
+
+  // The HTML is the pointer to everything above, so it is the one thing that must never be cached:
+  // serve a stale copy and the browser keeps loading the previous release's assets from its own
+  // cache, indefinitely and invisibly. Read per request rather than at boot so `npm run dev` still
+  // picks up edits - it is two small files, once per navigation, against the 44 requests this saves.
+  function sendPage(res, file) {
+    const html = fs.readFileSync(path.join(PUBLIC_DIR, file), 'utf8');
+    if (!IS_PRODUCTION) assetTag = `v${appVersion}-${hashPublicDir()}`;
+    res.set('Cache-Control', 'no-cache');
+    res.type('html').send(html.replaceAll('/assets/', `/assets/${assetTag}/`));
+  }
+
+  app.get('/login', (req, res) => {
+    sendPage(res, 'login.html');
+  });
+
+  // Bcrypt login with no attempt limit is the main exposed surface - cap failed
+  // attempts per IP instead of allowing unlimited guesses.
+  const loginLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    skipSuccessfulRequests: true,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'too many login attempts, try again later' },
+    // Without a handler this blocks silently, and the silence is the problem: once the limiter
+    // trips, requests stop reaching verifyLogin, so `auth.failure` stops being logged too. A
+    // sustained brute-force attempt therefore reads in the log as though it stopped, exactly when
+    // it's most active. This is the only line that says otherwise.
+    handler: (req, res, next, options) => {
+      logger.warn('auth.rate_limited', { ip: req.ip, user: (req.body && req.body.username) || null, limit: options.limit });
+      res.status(options.statusCode).json(options.message);
+    },
+  });
+
+  // Anything the pre-auth session held keeps its id through a login without this, so a session id
+  // planted before sign-in would still be valid after it. saveUninitialized:false means there's
+  // rarely a session to fixate here, but the guarantee should come from the login, not from that.
+  function regenerateSession(req) {
+    return new Promise((resolve, reject) => {
+      req.session.regenerate((err) => (err ? reject(err) : resolve()));
+    });
+  }
+
+  app.post('/login', loginLimiter, async (req, res) => {
+    const { username, password } = req.body || {};
+    try {
+      const account = await verifyLogin(username, password);
+      if (!account) {
+        logger.warn('auth.failure', { user: username, ip: req.ip });
+        return res.status(401).json({ error: 'invalid credentials' });
+      }
+      await regenerateSession(req);
+      req.session.authenticated = true;
+      req.session.username = account.username;
+      req.session.role = account.role;
+      logger.info('auth.success', { user: account.username, role: account.role, ip: req.ip });
+      res.json({ ok: true, role: account.role });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
     }
-  };
-  walk(PUBLIC_DIR);
-  return hash.digest('hex').slice(0, 10);
-}
+  });
 
-// Fixed at boot in production (the image's files can't change). Elsewhere sendPage re-hashes per
-// page load, since `npm run dev` doesn't restart on a public/ edit and a stale tag would pin it.
-const IS_PRODUCTION = process.env.NODE_ENV === 'production';
-let assetTag = `v${appVersion}-${hashPublicDir()}`;
-// public/ holds developer notes (CLAUDE.md) next to the files the browser needs, and /assets is
-// served without auth. No browser asset is markdown, so refuse it rather than ship docs to clients.
-app.use('/assets', (req, res, next) => (/\.md$/i.test(req.path) ? res.sendStatus(404) : next()));
-const pinnedAssets = express.static(PUBLIC_DIR, { index: false, immutable: true, maxAge: '365d' });
-app.use('/assets/:tag', (req, res, next) => (req.params.tag === assetTag ? pinnedAssets(req, res, next) : next()));
+  app.post('/logout', (req, res) => {
+    req.session.destroy(() => res.json({ ok: true }));
+  });
 
-// The bare mount stays for two reasons: anything referencing /assets/… directly rather than
-// through the HTML (app.js's template has the logo), and a browser still holding a cached
-// index.html from the previous release, which must keep working rather than 404 its way to a
-// blank page. Its max-age is short - enough to stop re-validating on every navigation within a
-// session, short enough that a deploy is picked up without a hard refresh.
-app.use('/assets', express.static(PUBLIC_DIR, { index: false, maxAge: '5m' }));
-
-// The HTML is the pointer to everything above, so it is the one thing that must never be cached:
-// serve a stale copy and the browser keeps loading the previous release's assets from its own
-// cache, indefinitely and invisibly. Read per request rather than at boot so `npm run dev` still
-// picks up edits - it is two small files, once per navigation, against the 44 requests this saves.
-function sendPage(res, file) {
-  const html = fs.readFileSync(path.join(PUBLIC_DIR, file), 'utf8');
-  if (!IS_PRODUCTION) assetTag = `v${appVersion}-${hashPublicDir()}`;
-  res.set('Cache-Control', 'no-cache');
-  res.type('html').send(html.replaceAll('/assets/', `/assets/${assetTag}/`));
-}
-
-app.get('/login', (req, res) => {
-  sendPage(res, 'login.html');
-});
-
-// Bcrypt login with no attempt limit is the main exposed surface - cap failed
-// attempts per IP instead of allowing unlimited guesses.
-const loginLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 10,
-  skipSuccessfulRequests: true,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'too many login attempts, try again later' },
-  // Without a handler this blocks silently, and the silence is the problem: once the limiter
-  // trips, requests stop reaching verifyLogin, so `auth.failure` stops being logged too. A
-  // sustained brute-force attempt therefore reads in the log as though it stopped, exactly when
-  // it's most active. This is the only line that says otherwise.
-  handler: (req, res, next, options) => {
-    logger.warn('auth.rate_limited', { ip: req.ip, user: (req.body && req.body.username) || null, limit: options.limit });
-    res.status(options.statusCode).json(options.message);
-  },
-});
-
-// Anything the pre-auth session held keeps its id through a login without this, so a session id
-// planted before sign-in would still be valid after it. saveUninitialized:false means there's
-// rarely a session to fixate here, but the guarantee should come from the login, not from that.
-function regenerateSession(req) {
-  return new Promise((resolve, reject) => {
-    req.session.regenerate((err) => (err ? reject(err) : resolve()));
+  app.get('/', requireAuth, (req, res) => {
+    sendPage(res, 'index.html');
   });
 }
-
-app.post('/login', loginLimiter, async (req, res) => {
-  const { username, password } = req.body || {};
-  try {
-    const account = await verifyLogin(username, password);
-    if (!account) {
-      logger.warn('auth.failure', { user: username, ip: req.ip });
-      return res.status(401).json({ error: 'invalid credentials' });
-    }
-    await regenerateSession(req);
-    req.session.authenticated = true;
-    req.session.username = account.username;
-    req.session.role = account.role;
-    logger.info('auth.success', { user: account.username, role: account.role, ip: req.ip });
-    res.json({ ok: true, role: account.role });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
 
 // Backs the Dockerfile's HEALTHCHECK - reachable with no credentials, deliberately narrow: a
 // trivial sqlite round-trip, not a docker CLI call. Only local sqlite gates health; a remote SSH
 // host being unreachable shouldn't restart the whole app and take down every other host's monitoring.
-app.get('/healthz', (req, res) => {
+function healthz(req, res) {
   try {
     db.ping();
   } catch (err) {
@@ -312,7 +357,8 @@ app.get('/healthz', (req, res) => {
     return res.status(503).type('text/plain').send(`unhealthy: ${health.reason}`);
   }
   res.type('text/plain').send('ok');
-});
+}
+app.get('/healthz', healthz);
 
 // Compares equal-length strings in constant time; a length mismatch is answered without one,
 // which leaks only the token's length. Plain !== leaks a prefix match through its return time,
@@ -338,14 +384,6 @@ app.get('/metrics', (req, res) => {
   res.send(prometheus.render({ lagMs: watchdog.status().lagMs }));
 });
 
-app.post('/logout', (req, res) => {
-  req.session.destroy(() => res.json({ ok: true }));
-});
-
-app.get('/', requireAuth, (req, res) => {
-  sendPage(res, 'index.html');
-});
-
 const api = express.Router();
 api.use(requireAuth);
 api.use(requestTimeout(REQUEST_TIMEOUT_MS));
@@ -355,8 +393,34 @@ api.use(hostDataRoutes);
 api.use(activityRoutes);
 api.use(settingsRoutes);
 api.use(containerRoutes);
+api.use(apiTokenRoutes);
 
-app.use('/api', api);
+// The agent API is bearer-only, so it is mounted before the session-guarded '/api' below and never
+// passes through requireAuth. Off unless AGENT_ENABLED=true (docs/architecture/server.md#api-tokens).
+// A separate AGENT_PORT moves it to its own listener (agentApp below) and it is not served here at all.
+let agentApp = null;
+if (agentListener) {
+  agentApp = express();
+  if (process.env.TRUST_PROXY === 'true') agentApp.set('trust proxy', 1);
+  agentApp.use(logSlowRequests, express.json());
+  agentApp.get('/healthz', healthz);
+  agentApp.use('/api/agent/v1', requestTimeout(REQUEST_TIMEOUT_MS), agentRoutes);
+  agentApp.use((req, res) => res.status(404).json({ error: 'not found' }));
+  app.use('/api/agent', (req, res) => res.status(404).json({ error: 'the agent API is served on its own port (AGENT_PORT)' }));
+} else if (process.env.AGENT_ENABLED === 'true') {
+  app.use('/api/agent/v1', requestTimeout(REQUEST_TIMEOUT_MS), agentRoutes);
+} else {
+  // Answered here rather than left to fall into '/api', whose requireAuth would say 401 and
+  // suggest the route exists behind a login.
+  app.use('/api/agent', (req, res) => res.status(404).json({ error: 'agent API is not enabled' }));
+}
+
+if (AGENT_ONLY) {
+  // Nothing but /healthz, /metrics and the agent API is served: no UI, no login, no UI /api.
+  app.use((req, res) => res.status(404).json({ error: 'not found' }));
+} else {
+  app.use('/api', api);
+}
 
 // Anything a route throws that it doesn't handle lands here - express's default handler would
 // otherwise leak the stack trace unless NODE_ENV=production. Four arguments mark this as an
@@ -378,6 +442,7 @@ if (require.main === module) {
     // "did it actually come up, and as what version?" is looking.
     logger.banner(appVersion, `http://localhost:${PORT}`);
     logger.info('app.started', {
+      mode: AGENT_ONLY ? 'agent-only' : 'full',
       version: appVersion,
       port: PORT,
       nodeEnv: process.env.NODE_ENV || 'development',
@@ -400,9 +465,12 @@ if (require.main === module) {
   // Node defaults to 300s here - five minutes of a held connection slot for a request that's
   // never answering (see requestTimeout above). This is the socket-level backstop for anything
   // middleware doesn't cover; keepAliveTimeout stays under it so idle sockets get recycled.
-  server.requestTimeout = REQUEST_TIMEOUT_MS + 10_000;
-  server.headersTimeout = 30_000;
-  server.keepAliveTimeout = 20_000;
+  const tuneServer = (srv) => {
+    srv.requestTimeout = REQUEST_TIMEOUT_MS + 10_000;
+    srv.headersTimeout = 30_000;
+    srv.keepAliveTimeout = 20_000;
+  };
+  tuneServer(server);
 
   // Nothing here reaches Express, so no middleware above (request.slow included) can ever see it -
   // a malformed request, or a client that stalls mid-headers, is otherwise destroyed by Node with
@@ -410,7 +478,7 @@ if (require.main === module) {
   // stays quiet; anything else is the interesting one, e.g. a corrupt request line from a proxy.
   //
   // See clientErrorStatus for why the response isn't a flat 400.
-  server.on('clientError', (err, socket) => {
+  const onClientError = (err, socket) => {
     if (err.code !== 'ECONNRESET') {
       logger.warn('http.client_error', { code: err.code, message: err.message });
     }
@@ -419,7 +487,21 @@ if (require.main === module) {
     // or corrupts a partly-written one.
     if (!socket.writable || socket.bytesWritten > 0) return socket.destroy();
     socket.end(`HTTP/1.1 ${clientErrorStatus(err.code)}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-  });
+  };
+  server.on('clientError', onClientError);
+
+  let agentServer = null;
+  if (agentApp) {
+    agentServer = agentApp.listen(agentListener.port, agentListener.bind, () => {
+      logger.info('app.agent_listener.started', { port: agentListener.port, bind: agentListener.bind || 'all interfaces' });
+    });
+    tuneServer(agentServer);
+    agentServer.on('clientError', onClientError);
+    agentServer.on('error', (err) => {
+      logger.error('app.agent_listener.failed', { port: agentListener.port, error: err.message });
+      process.exit(1);
+    });
+  }
 
   // There is deliberately no server.on('timeout') listener and no server.timeout. It defaults to 0
   // (disabled) in Node >= 13, so a listener alone can never fire - and merely attaching one
@@ -451,6 +533,8 @@ if (require.main === module) {
     metricsCollector.stop();
     imageUpdates.stop();
     eventWatcher.stop();
+    agentEvents.closeAll();
+    agentLogs.closeAll();
     alerts.stop();
 
     const startedAt = Date.now();
@@ -469,7 +553,13 @@ if (require.main === module) {
 
     // server.close() waits for open connections to end, but log/event SSE streams
     // are intentionally long-lived - don't let them block shutdown indefinitely.
-    server.close(() => finish('drained'));
+    let pendingListeners = agentServer ? 2 : 1;
+    const listenerClosed = () => {
+      pendingListeners -= 1;
+      if (pendingListeners === 0) finish('drained');
+    };
+    server.close(listenerClosed);
+    if (agentServer) agentServer.close(listenerClosed);
     setTimeout(() => finish('timeout'), 5000);
   };
 
@@ -477,4 +567,15 @@ if (require.main === module) {
   process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-module.exports = { app, api, requestTimeout, requireHost, clientErrorStatus, slowThresholdFor };
+module.exports = {
+  app,
+  agentApp,
+  parseAgentListener,
+  parseAgentOnly,
+  AGENT_ONLY,
+  api,
+  requestTimeout,
+  requireHost,
+  clientErrorStatus,
+  slowThresholdFor,
+};

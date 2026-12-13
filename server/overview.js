@@ -50,7 +50,7 @@ function buildHostSpark(rows, now) {
   return { cpu, mem };
 }
 
-function hostOverview({ host, snapshot, openAlerts = 0, lastReachability = null, imageUpdates = 0, spark = null }) {
+function hostOverview({ host, snapshot, openAlerts = 0, lastReachability = null, imageUpdates = 0, spark = null, agentFacts = null }) {
   const polled = !!(snapshot && snapshot.ts);
   const reachable = polled ? snapshot.reachable !== false : null;
   // Counted only once a poll has delivered a container list: before that, or while down, zero
@@ -62,6 +62,9 @@ function hostOverview({ host, snapshot, openAlerts = 0, lastReachability = null,
     id: host.id,
     name: hostDisplayName(host, snapshot),
     remote: !!host.dockerHost && host.dockerHost.startsWith('ssh://'),
+    type: host.type === 'agent' ? 'agent' : 'docker',
+    agent: host.type === 'agent' ? agentFacts : null,
+    insecure: host.type === 'agent' && /^http:/i.test(String(host.agentUrl)),
     // Last known, kept while down - the engine doesn't change because the host went away.
     engine: (snapshot && snapshot.hostInfo && snapshot.hostInfo.engine) || null,
     polled,

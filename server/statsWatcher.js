@@ -2,6 +2,7 @@
 // so test/statsWatcher.test.js swaps it for a fake to exercise the buffering, staleness and
 // restart paths without a docker daemon. Same reason eventWatcher's tests reach db that way.
 const docker = require('./docker');
+const hostDriver = require('./hostDriver');
 // parseStatsLine lives in docker.js - getStats (the one-shot fallback) shares it too, so a
 // malformed row is skipped there the same way it is here. Re-exported below unchanged.
 const { parseStatsLine } = docker;
@@ -44,7 +45,7 @@ function ingestChunk(state, hostId, text) {
 // one-shot call fallback getSamples returning null triggers.
 const watcher = createRestartingWatcher({
   logPrefix: 'stats',
-  spawnChild: (host) => docker.streamStats(host),
+  spawnChild: (host) => hostDriver.streamStats(host),
   initState: () => ({ samples: new Map() }),
   beforeRestart: (state) => state.samples.clear(),
   wireChild: (state, child, host) => {

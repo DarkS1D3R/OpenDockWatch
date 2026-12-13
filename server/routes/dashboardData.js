@@ -1,6 +1,6 @@
 const db = require('../db');
 const metricsCollector = require('../metricsCollector');
-const { listContainers, getStats, getTopology } = require('../docker');
+const hostDriver = require('../hostDriver');
 // The module object too, for iconHintFor - same reasoning as containers.js's docker require.
 const docker = require('../docker');
 const { HISTORY_RANGES } = require('../historyRanges');
@@ -42,7 +42,7 @@ function restartCountsFor(hostId, statsTs) {
 async function containersFor(host, { fresh = false } = {}) {
   const snapshot = metricsCollector.getSnapshot(host.id);
   const useSnapshot = !fresh && snapshot && snapshot.reachable && snapshot.statsTs;
-  const containers = useSnapshot ? snapshot.containers : await listContainers(host);
+  const containers = useSnapshot ? snapshot.containers : await hostDriver.listContainers(host);
   // fresh means "a start/stop/restart just happened, staleness reads as didn't work" - that
   // applies to restartCount1h too, so it bypasses the cache here the same way the container list
   // itself bypasses the snapshot above, rather than serving a count from before the action.
@@ -64,7 +64,7 @@ async function containersFor(host, { fresh = false } = {}) {
 async function statsFor(host) {
   const snapshot = metricsCollector.getSnapshot(host.id);
   if (snapshot && snapshot.reachable && snapshot.statsTs) return snapshot.stats;
-  return getStats(host);
+  return hostDriver.getStats(host);
 }
 
 // untilMs (exclusive) pans the window into the past; null means "ending now".
@@ -74,8 +74,16 @@ function hostHistoryFor(hostId, rangeKey, untilMs = null) {
   return db.getHostMetricsHistory(hostId, untilMs - range.sinceMs, range.bucketMs, untilMs);
 }
 
+// Seeds a freshly loaded List view's sparklines. Ends before statsTs (the client records that sample
+// itself); the window spans `count` polls with slack, so pre-restart rows don't join the line.
+function recentContainerMetricsFor(host, containers, statsTs, count) {
+  const untilTs = statsTs || Date.now();
+  const ids = containers.filter((c) => c.state === 'running').map((c) => c.id);
+  return db.getRecentContainerMetrics(host.id, ids, untilTs - count * metricsCollector.POLL_MS * 2, untilTs, count);
+}
+
 async function topologyFor(host) {
-  const topology = await getTopology(host, metricsCollector.getSnapshot(host.id));
+  const topology = await hostDriver.getTopology(host, metricsCollector.getSnapshot(host.id));
   const alertCounts = db.getOpenAlertCountsByContainer(host.id);
   for (const node of topology.nodes) node.openAlerts = alertCounts.get(node.id) || 0;
   return topology;
@@ -102,4 +110,12 @@ function dashboardExtrasFor(host, statsTs) {
   return extras;
 }
 
-module.exports = { containersFor, statsFor, hostHistoryFor, topologyFor, dashboardExtrasFor, forgetDashboardCaches };
+module.exports = {
+  containersFor,
+  statsFor,
+  hostHistoryFor,
+  recentContainerMetricsFor,
+  topologyFor,
+  dashboardExtrasFor,
+  forgetDashboardCaches,
+};

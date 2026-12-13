@@ -1,5 +1,5 @@
 // Admin-provided start/stop scripts for a compose project, found by convention under
-// COMPOSE_SCRIPTS_DIR/<hostId>/<project>/<action>.sh. Local host only for now. See
+// COMPOSE_SCRIPTS_DIR/<hostId>/<project>/<action>.sh. Local host only; an agent host runs its own. See
 // docs/architecture/server.md#compose-scripts.
 const fs = require('fs');
 const path = require('path');
@@ -29,7 +29,7 @@ function scriptTimeoutMs() {
 // Absolute path of the script for this host/project/action, or null when none applies. realpath
 // on both sides so neither `..` nor a symlink can point the lookup outside the scripts directory.
 async function resolveScript(baseDir, host, project, action) {
-  if (!baseDir || host.dockerHost || !SCRIPT_ACTIONS.has(action) || !PROJECT_RE.test(project)) return null;
+  if (!baseDir || host.dockerHost || host.type === 'agent' || !SCRIPT_ACTIONS.has(action) || !PROJECT_RE.test(project)) return null;
   try {
     const realBase = await fs.promises.realpath(baseDir);
     const real = await fs.promises.realpath(path.join(baseDir, host.id, project, `${action}.sh`));
@@ -155,6 +155,7 @@ function runSucceeded(run) {
 
 module.exports = {
   SCRIPT_ACTIONS,
+  PROJECT_RE,
   scriptsDir,
   resolveScript,
   runScript,

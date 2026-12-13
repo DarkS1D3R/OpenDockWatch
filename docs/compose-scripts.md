@@ -14,7 +14,7 @@ Use a script when the batch action isn't enough, for example to:
 
 Limits in this first version:
 
-- **Local host only.** This means a host with no `dockerHost` in `config/hosts.json`. Remote SSH hosts always use the batch action.
+- **Local host only, or an agent host.** Local means a host with no `dockerHost` in `config/hosts.json`. Remote SSH hosts always use the batch action. On an [agent host](hosts.md) the script runs on the agent, from the agent's own `COMPOSE_SCRIPTS_DIR` and under the agent's own host id; the central needs no copy.
 - **Start and stop only.** **Restart all** always uses the batch action.
 - **No `docker compose` in the image.** The OpenDockWatch image ships the `docker` CLI, `bash` and `ssh`, but not the compose plugin. See [Writing a script](#writing-a-script) for what that means.
 

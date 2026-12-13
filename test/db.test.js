@@ -103,6 +103,49 @@ test('insertMetrics', async (t) => {
     const all = db.getContainerMetricsHistory(HOST, 'c-until', base - 1000, 15_000);
     assert.equal(all.length, 2, 'omitting untilTs should read up to now');
   });
+
+  // The List view's sparkline backfill: the newest `limit` raw rows, returned oldest first.
+  await t.test('getRecentContainerMetrics keeps the newest rows inside the window, oldest first', () => {
+    const base = nextTs + 60_000;
+    nextTs = base + 100_000;
+    db.insertMetrics([
+      sample('c-recent', { ts: base, cpuPerc: 1, memUsedBytes: 100 }),
+      sample('c-recent', { ts: base + 5000, cpuPerc: 2, memUsedBytes: 200 }),
+      sample('c-recent', { ts: base + 10_000, cpuPerc: 3, memUsedBytes: 300 }),
+      sample('c-recent', { ts: base + 15_000, cpuPerc: 4, memUsedBytes: 400 }),
+      sample('c-recent-other', { ts: base + 5000, cpuPerc: 9, memUsedBytes: 900 }),
+    ]);
+    // untilTs is exclusive (the client records that sample itself) and LIMIT drops the oldest.
+    const recent = db.getRecentContainerMetrics(HOST, ['c-recent', 'c-recent-other', 'c-none'], base, base + 15_000, 2);
+    assert.deepEqual(recent['c-recent'], [
+      { cpu: 2, mem: 200 },
+      { cpu: 3, mem: 300 },
+    ]);
+    assert.deepEqual(recent['c-recent-other'], [{ cpu: 9, mem: 900 }]);
+    assert.ok(!('c-none' in recent), 'a container with no rows should be left out');
+
+    const windowed = db.getRecentContainerMetrics(HOST, ['c-recent'], base + 6000, base + 20_000, 10);
+    assert.deepEqual(
+      windowed['c-recent'].map((r) => r.cpu),
+      [3, 4],
+      'rows before sinceTs (e.g. from before a restart) must not join the line'
+    );
+    assert.ok(!('c-recent' in db.getRecentContainerMetrics('db-test-other-host', ['c-recent'], base, base + 20_000, 10)));
+  });
+
+  // Same rule as every query here: the index must cover the ORDER BY, not fall back to a sort.
+  await t.test('the recent-metrics query is served by the lookup index without a temp sort', () => {
+    const plan = db.client
+      .prepare(
+        `EXPLAIN QUERY PLAN SELECT cpu_perc, mem_used_bytes FROM container_metrics
+         WHERE host_id = 'h' AND container_id = 'c' AND ts >= 0 AND ts < 1 ORDER BY ts DESC LIMIT 5`
+      )
+      .all()
+      .map((r) => r.detail)
+      .join(' | ');
+    assert.match(plan, /idx_container_metrics_lookup/);
+    assert.doesNotMatch(plan, /TEMP B-TREE/);
+  });
 });
 
 // clearEvents is a soft delete for the same reason clearAlerts below is: the events table is the

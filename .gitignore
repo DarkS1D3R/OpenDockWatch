@@ -3,3 +3,4 @@ node_modules/
 config/hosts.json
 *.log
 data/
+config/secrets.json

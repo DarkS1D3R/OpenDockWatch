@@ -87,6 +87,20 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_audit_log_lookup ON audit_log (host_id, ts);
 
+  -- Bearer tokens for the agent API (see server/apiTokens.js). Only the SHA-256 of a token is
+  -- stored; the UNIQUE on token_hash is also the index the per-request lookup walks.
+  CREATE TABLE IF NOT EXISTS api_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    token_prefix TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    created_by TEXT,
+    last_used_at INTEGER,
+    revoked_at INTEGER
+  );
+
   CREATE TABLE IF NOT EXISTS alerts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts INTEGER NOT NULL,
@@ -247,6 +261,19 @@ const stmts = {
     VALUES (@ts, @username, @hostId, @containerId, @containerName, @action, @result, @error)
   `),
   updateAuditLogResult: db.prepare(`UPDATE audit_log SET result = ?, error = ? WHERE id = ?`),
+  insertApiToken: db.prepare(`
+    INSERT INTO api_tokens (name, scope, token_hash, token_prefix, created_at, created_by)
+    VALUES (@name, @scope, @tokenHash, @tokenPrefix, @createdAt, @createdBy)
+  `),
+  // token_hash is deliberately not selected: only findActiveTokenByHash ever compares it.
+  listApiTokens: db.prepare(`
+    SELECT id, name, scope, token_prefix AS prefix, created_at AS createdAt, created_by AS createdBy,
+           last_used_at AS lastUsedAt, revoked_at AS revokedAt
+    FROM api_tokens ORDER BY id DESC
+  `),
+  findActiveTokenByHash: db.prepare(`SELECT id, name, scope FROM api_tokens WHERE token_hash = ? AND revoked_at IS NULL`),
+  revokeApiToken: db.prepare(`UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`),
+  touchApiToken: db.prepare(`UPDATE api_tokens SET last_used_at = ? WHERE id = ?`),
   insertAlert: db.prepare(`
     INSERT INTO alerts (ts, host_id, container_id, container_name, rule, severity, message, acknowledged)
     VALUES (@ts, @hostId, @containerId, @containerName, @rule, @severity, @message, 0)
@@ -459,6 +486,14 @@ const stmts = {
     GROUP BY bucket
     ORDER BY bucket ASC
   `),
+  // Newest first so LIMIT keeps the most recent; served by idx_container_metrics_lookup, ORDER BY included.
+  recentContainerMetrics: db.prepare(`
+    SELECT cpu_perc AS cpu, mem_used_bytes AS mem
+    FROM container_metrics
+    WHERE host_id = @hostId AND container_id = @containerId AND ts >= @sinceTs AND ts < @untilTs
+    ORDER BY ts DESC
+    LIMIT @limit
+  `),
   hostMetricsHistory: db.prepare(`
     SELECT
       ${BUCKET_EXPR} AS bucket,
@@ -568,6 +603,31 @@ function insertAuditLog(entry) {
 
 function updateAuditLogResult(id, result, error) {
   stmts.updateAuditLogResult.run(result, error, id);
+}
+
+// The plaintext token is returned here and nowhere else; only its hash is stored. The require is
+// lazy because apiTokens.js requires this module at load.
+function createApiToken({ name, scope, createdBy = null }) {
+  const { token, hash, prefix } = require('./apiTokens').generateToken();
+  const info = stmts.insertApiToken.run({ name, scope, tokenHash: hash, tokenPrefix: prefix, createdAt: Date.now(), createdBy });
+  return { id: Number(info.lastInsertRowid), token };
+}
+
+function listApiTokens() {
+  return stmts.listApiTokens.all();
+}
+
+function findActiveTokenByHash(hash) {
+  return stmts.findActiveTokenByHash.get(hash) || null;
+}
+
+// Keeps the row and its history; true only when an active token was actually revoked.
+function revokeApiToken(id) {
+  return stmts.revokeApiToken.run(Date.now(), id).changes > 0;
+}
+
+function touchApiToken(id, ts) {
+  stmts.touchApiToken.run(ts, id);
 }
 
 function insertAlert(alert) {
@@ -841,6 +901,17 @@ function getContainerMetricsHistory(hostId, containerId, sinceTs, bucketMs, unti
   return withIoRates(stmts.containerMetricsHistory.all({ hostId, containerId, sinceTs, bucketMs, untilTs }));
 }
 
+// The List view's sparkline backfill: up to `limit` raw samples per container, oldest first, in
+// [sinceTs, untilTs). A container with none is left out. See docs/architecture/server.md.
+function getRecentContainerMetrics(hostId, containerIds, sinceTs, untilTs, limit) {
+  const out = {};
+  for (const containerId of containerIds) {
+    const rows = stmts.recentContainerMetrics.all({ hostId, containerId, sinceTs, untilTs, limit });
+    if (rows.length) out[containerId] = rows.reverse();
+  }
+  return out;
+}
+
 function getHostMetricsHistory(hostId, sinceTs, bucketMs, untilTs = Number.MAX_SAFE_INTEGER) {
   return stmts.hostMetricsHistory.all({ hostId, sinceTs, bucketMs, untilTs });
 }
@@ -936,6 +1007,11 @@ module.exports = {
   insertEvent,
   insertAuditLog,
   updateAuditLogResult,
+  createApiToken,
+  listApiTokens,
+  findActiveTokenByHash,
+  revokeApiToken,
+  touchApiToken,
   insertAlert,
   ackAlert,
   getAlertHostId,
@@ -981,6 +1057,7 @@ module.exports = {
   countOpenAlerts,
   getOpenAlertCountsByContainer,
   getContainerMetricsHistory,
+  getRecentContainerMetrics,
   getHostMetricsHistory,
   getSetting,
   setSetting,

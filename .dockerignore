@@ -2,6 +2,8 @@ node_modules
 .env
 .git
 config/hosts.json
+# Agent tokens, encrypted but still credentials: mounted with ./config at runtime, never baked into the image.
+config/secrets.json
 
 # Runtime state, not source. Without this, `docker compose up --build` on a machine that has
 # already run OpenDockWatch bakes the developer's own sqlite database into the image - metrics

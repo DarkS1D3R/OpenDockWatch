@@ -21,6 +21,10 @@ export default {
     stats: { type: Object, default: () => ({}) },
     hostId: { type: String, required: true },
     isAdmin: { type: Boolean, default: false },
+    // Per-host limits on top of the role (an agent token's scope); see lib/hostCapabilities.js.
+    canAct: { type: Boolean, default: false },
+    canTop: { type: Boolean, default: false },
+    canLogs: { type: Boolean, default: true },
     actionInFlight: { type: Object, default: () => ({}) },
   },
   emits: ['close', 'action', 'open-log-viewer'],
@@ -65,7 +69,7 @@ export default {
     },
     // `docker top` only works on a running container, so the section is not offered otherwise.
     canShowTop() {
-      return this.isAdmin && this.container.state === 'running';
+      return this.canTop && this.container.state === 'running';
     },
     imageUpdate() {
       return imageUpdateText(this.container.imageUpdate);
@@ -107,7 +111,7 @@ export default {
         this.top = null;
         this.topError = null;
         if (newId) {
-          this.openStream(newId);
+          if (this.canLogs) this.openStream(newId);
           this.fetchInspect(newId);
           if (this.topOpen && this.canShowTop) this.fetchTop(newId);
         }
@@ -367,16 +371,16 @@ export default {
           </details>
         </template>
 
-        <div class="detail-actions" v-if="isAdmin">
+        <div class="detail-actions" v-if="canAct">
           <button v-for="a in rowActions(container.state)" :key="a" :disabled="!!actionInFlight[container.id]" @click="$emit('action', container, a)">{{ actionLabel(a) }}</button>
         </div>
 
-        <div class="log-section-header">
+        <div v-if="canLogs" class="log-section-header">
           <h3>Logs</h3>
           <span v-if="suspended" class="log-paused-badge" title="Paused while this tab was in the background - it resumes from the latest lines when you come back">paused</span>
           <button class="small-btn" @click="$emit('open-log-viewer')" title="Open larger log view with filtering">Log Viewer ⤢</button>
         </div>
-        <div class="log-view-wrap">
+        <div v-if="canLogs" class="log-view-wrap">
           <div v-if="loading" class="log-loading-overlay"><span class="spinner"></span> Loading…</div>
           <pre class="log-view detail-log" ref="previewLogView" @scroll="onScroll"><div v-for="line in previewLines" :key="line.id" class="log-line" :class="{ 'log-line-error': line.level === 'error', 'log-line-warn': line.level === 'warn' }" v-html="line.baseHtml"></div></pre>
           <button v-show="!atBottom" class="scroll-bottom-btn" @click="scrollToBottom" title="Scroll to bottom">&#8595; Bottom</button>

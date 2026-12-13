@@ -533,10 +533,18 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Tabular digits so a value's width only changes when it gains a digit, not per glyph. */
+.cell-metric-row > .metric-value {
+  font-variant-numeric: tabular-nums;
+}
+/* The faint full-width baseline is the chart's track: the part a new container's line hasn't
+   reached yet reads as "not sampled yet" rather than as a chart that stops partway. Inset shadow,
+   not a border, so it adds no height and paints under the line and area. */
 .mini-spark {
   display: block;
   width: 100%;
   height: 20px;
+  box-shadow: inset 0 -1px 0 rgba(var(--tint-rgb), 0.12);
 }
 .mini-spark-svg {
   width: 100%;
@@ -557,7 +565,6 @@ body {
   display: block;
   width: 100%;
   height: 100%;
-  border-bottom: 1px solid rgba(var(--tint-rgb), 0.08);
 }
 /* A button rather than a div: this is the click target that opens the metrics modal, so it should
    be reachable and operable from the keyboard like every other action in the row. Stripped back to
@@ -943,6 +950,16 @@ table.containers th.sortable:hover {
 }
 .audit-pending {
   color: var(--warn);
+}
+/* API tokens tab: a revoked row stays for the record but reads as inactive. */
+.token-revoked {
+  opacity: 0.55;
+}
+.token-created {
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
 }
 /* A failed action's docker/ssh stderr sits on its own full-width row under it: it is long, and
    nowrap in a cell would have stretched the whole table to fit one message. */
@@ -2317,7 +2334,8 @@ table.containers td:nth-child(7) {
   height: 400px;
   overflow-y: auto;
   font-family: 'Cascadia Code', Consolas, monospace;
-  font-size: 12px;
+  /* Settings -> Appearance -> Text size (lib/logFontSize.js); values come from the type scale. */
+  font-size: var(--log-font-size, 12px);
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-all;
@@ -3136,12 +3154,24 @@ table.hosts-table tr:last-child td {
   flex: 0 1 120px;
   min-width: 60px;
 }
+.host-type-switch {
+  margin-bottom: 12px;
+}
 .host-kind {
   margin-left: 6px;
   font-size: 11px;
   border: 1px solid var(--border);
   border-radius: 4px;
   padding: 0 4px;
+}
+/* An agent reached over plain HTTP: the warning hue plus the words, never colour alone. */
+.host-kind.host-insecure {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+.host-insecure-note {
+  color: var(--warn);
+  margin: 0 0 8px;
 }
 .host-status {
   display: inline-flex;
@@ -3292,6 +3322,15 @@ table.hosts-table tr:last-child td {
 .log-theme-preset-btn.active {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent);
+}
+.log-font-size {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.log-font-size .app-theme-options {
+  margin-bottom: 0;
 }
 .log-theme-custom {
   display: flex;

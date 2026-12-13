@@ -19,6 +19,7 @@ export default {
     // The last failed acknowledge or clear (app.js owns those actions), shown above the list.
     alertActionError: { type: String, default: null },
     isAdmin: { type: Boolean, default: false },
+    canLogs: { type: Boolean, default: true },
     // Ids of the containers that exist on this host right now - an alert for one that has since been
     // removed or recreated has no log left to jump to.
     containerIds: { type: Array, default: () => [] },
@@ -237,7 +238,7 @@ export default {
               <div class="alert-message">{{ a.message }}</div>
               <div class="alert-row-actions">
                 <button
-                  v-if="a.container_id"
+                  v-if="a.container_id && canLogs"
                   class="small-btn"
                   :disabled="!existingContainerIds.has(a.container_id)"
                   :title="logsTitle(a.container_id)"
@@ -298,7 +299,7 @@ export default {
                   <td class="event-action">{{ e.action }}</td>
                   <td class="event-logs">
                     <button
-                      v-if="e.containerId"
+                      v-if="e.containerId && canLogs"
                       class="small-btn"
                       :disabled="!existingContainerIds.has(e.containerId)"
                       :title="logsTitle(e.containerId)"

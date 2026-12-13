@@ -1,9 +1,9 @@
 const express = require('express');
 const { loadHosts } = require('../hosts');
 const { requireAdmin } = require('../auth');
-const { checkHost, getHostInfo, getDiskUsage, getDiskUsageImages, getContainerInspect, maskInspectForViewer } = require('../docker');
-// The module object for getContainerTop, so test/index.test.js can stub it without a daemon.
-const docker = require('../docker');
+const { maskInspectForViewer } = require('../docker');
+const hostDriver = require('../hostDriver');
+const agentClient = require('../agentClient');
 const db = require('../db');
 const { computeContainerUptime, computeHostUptime } = require('../uptime');
 const { HISTORY_RANGES } = require('../historyRanges');
@@ -13,9 +13,17 @@ const { hostDisplayName, hostOverview, buildHostSpark, sparkWindowStart, SPARK_B
 const imageUpdates = require('../imageUpdates');
 const inventory = require('../inventory');
 const { requireHost, requireContainerId, intParam, dockerError } = require('./middleware');
-const { containersFor, statsFor, hostHistoryFor, topologyFor, dashboardExtrasFor } = require('./dashboardData');
+const { containersFor, statsFor, hostHistoryFor, recentContainerMetricsFor, topologyFor, dashboardExtrasFor } = require('./dashboardData');
 
 const router = express.Router();
+
+// Caps ?backfill on /dashboard - one indexed LIMIT query per running container, sqlite only.
+const MAX_SPARK_BACKFILL = 60;
+
+// What the UI needs to cap itself on an agent host: its type and the facts (version, token scope) the central last read.
+function agentFields(h) {
+  return h.type === 'agent' ? { type: 'agent', agent: agentClient.getFacts(h.id) } : { type: 'docker' };
+}
 
 // The collector already establishes reachability and hostname for every host every POLL_MS -
 // probing again per request meant a CLI spawn (and up to a 20s SSH timeout) per browser poll for
@@ -26,20 +34,20 @@ router.get('/hosts', async (req, res) => {
     hosts.map(async (h) => {
       const snapshot = metricsCollector.getSnapshot(h.id);
       if (snapshot && snapshot.ts) {
-        return { id: h.id, name: hostDisplayName(h, snapshot), reachable: snapshot.reachable };
+        return { id: h.id, name: hostDisplayName(h, snapshot), reachable: snapshot.reachable, ...agentFields(h) };
       }
-      const reachable = await checkHost(h);
+      const reachable = await hostDriver.checkHost(h);
       let name = h.name;
       // Local (non-SSH) hosts don't need a manually configured name - fall back to the
       // machine's real hostname from `docker info` so hosts.json can omit it entirely.
       if (!name && !h.dockerHost && reachable) {
         try {
-          name = (await getHostInfo(h)).hostname;
+          name = (await hostDriver.getHostInfo(h)).hostname;
         } catch {
           /* best-effort */
         }
       }
-      return { id: h.id, name: name || h.id, reachable };
+      return { id: h.id, name: name || h.id, reachable, ...agentFields(h) };
     })
   );
   res.json(results);
@@ -76,6 +84,7 @@ router.get('/overview', (req, res) => {
         openAlerts: db.countOpenAlerts(host.id),
         lastReachability: db.getLastHostReachability(host.id),
         imageUpdates: imageUpdates.countOutdated(host.id),
+        agentFacts: host.type === 'agent' ? agentClient.getFacts(host.id) : null,
       });
     })
   );
@@ -97,12 +106,11 @@ router.get('/hosts/:hostId/dashboard', requireHost, async (req, res) => {
     const [containers, stats] = await Promise.all([containersFor(host), statsFor(host)]);
     const snapshot = metricsCollector.getSnapshot(host.id);
     const extras = dashboardExtrasFor(host, snapshot && snapshot.statsTs);
-    res.json({
-      containers,
-      stats,
-      metricsHistory: extras.metricsHistory,
-      alerts: extras.alerts,
-    });
+    const body = { containers, stats, metricsHistory: extras.metricsHistory, alerts: extras.alerts };
+    // Only the first poll after a host is picked asks: it seeds the List view's sparklines.
+    const backfill = intParam(req.query.backfill, 0, MAX_SPARK_BACKFILL);
+    if (backfill > 0) body.containerMetricsRecent = recentContainerMetricsFor(host, containers, snapshot && snapshot.statsTs, backfill);
+    res.json(body);
   } catch (err) {
     dockerError(res, err);
   }
@@ -122,7 +130,7 @@ router.get('/hosts/:hostId/containers', requireHost, async (req, res) => {
 router.get('/hosts/:hostId/containers/:id/inspect', requireHost, requireContainerId, async (req, res) => {
   const host = req.odwHost;
   try {
-    const inspect = await getContainerInspect(host, req.params.id);
+    const inspect = await hostDriver.getContainerInspect(host, req.params.id);
     if (req.session.role === 'admin') return res.json(inspect);
     res.json(maskInspectForViewer(inspect));
   } catch (err) {
@@ -134,7 +142,7 @@ router.get('/hosts/:hostId/containers/:id/inspect', requireHost, requireContaine
 // where --password=... and tokens end up. Read-only does not mean "may read every secret".
 router.get('/hosts/:hostId/containers/:id/top', requireAdmin, requireHost, requireContainerId, async (req, res) => {
   try {
-    res.json(await docker.getContainerTop(req.odwHost, req.params.id));
+    res.json(await hostDriver.getContainerTop(req.odwHost, req.params.id));
   } catch (err) {
     // docker's own refusal for a stopped container is a state, not a gateway failure.
     if (/is not running/i.test(err.stderr || err.message)) return res.status(409).json({ error: 'container is not running' });
@@ -149,7 +157,7 @@ router.get('/hosts/:hostId/info', requireHost, async (req, res) => {
   const snapshot = metricsCollector.getSnapshot(req.params.hostId);
   if (snapshot && snapshot.reachable && snapshot.hostInfo) return res.json(snapshot.hostInfo);
   try {
-    res.json(await getHostInfo(host));
+    res.json(await hostDriver.getHostInfo(host));
   } catch (err) {
     dockerError(res, err);
   }
@@ -181,7 +189,7 @@ router.get('/hosts/:hostId/disk-usage', requireHost, async (req, res) => {
     return res.json({ rows: snapshot.diskUsage || [], error: snapshot.diskUsageError || null });
   }
   try {
-    res.json({ rows: await getDiskUsage(host), error: null });
+    res.json({ rows: await hostDriver.getDiskUsage(host), error: null });
   } catch (err) {
     dockerError(res, err);
   }
@@ -193,7 +201,7 @@ router.get('/hosts/:hostId/disk-usage', requireHost, async (req, res) => {
 router.get('/hosts/:hostId/disk-usage/images', requireHost, async (req, res) => {
   const host = req.odwHost;
   try {
-    res.json(await getDiskUsageImages(host));
+    res.json(await hostDriver.getDiskUsageImages(host));
   } catch (err) {
     dockerError(res, err);
   }
