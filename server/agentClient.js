@@ -50,7 +50,8 @@ function newState(id, parsed) {
     base: parsed.url,
     url,
     transport: url.protocol === 'https:' ? https : http,
-    agent: new Agent({ keepAlive: true, maxSockets: limits.maxConcurrent + 2 }),
+    // Both pools share this agent, so it must fit them together or a queued request times out in the socket queue.
+    agent: new Agent({ keepAlive: true, maxSockets: limits.maxConcurrent + limits.maxLogConcurrent + 2 }),
     // Actions never reuse a socket: a stale keep-alive reset on a POST would leave its outcome ambiguous.
     actionAgent: new Agent({ keepAlive: false }),
     pools: {

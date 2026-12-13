@@ -707,6 +707,30 @@ test.describe('logs', () => {
     assert.match(results[1].message, /was removed or changed/);
   });
 
+  test('with both pools full, a further main request still gets a socket instead of waiting in the keep-alive agent', async () => {
+    agentClient.limits.requestTimeoutMs = 1_000;
+    agentClient.limits.maxQueueWaitMs = 60_000;
+    const { host } = await startAgent({
+      '/info': LOGS_INFO,
+      '/containers/abc/logs/history': () => {},
+      '/stats': () => {},
+      '/containers': json(200, []),
+    });
+    assert.deepEqual(await agentClient.listContainers(host), []);
+    const held = [
+      ...Array.from({ length: agentClient.limits.maxLogConcurrent }, () =>
+        agentClient.getLogsBefore(host, 'abc', { before: 'x', limit: 1 })
+      ),
+      ...Array.from({ length: agentClient.limits.maxConcurrent - 1 }, () => agentClient.getStats(host)),
+    ].map((p) => p.catch((err) => err));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const startedAt = Date.now();
+    assert.deepEqual(await agentClient.listContainers(host), []);
+    assert.ok(Date.now() - startedAt < 500, 'the request did not wait for a free socket');
+    agentClient.forgetHost('edge-01');
+    await Promise.all(held);
+  });
+
   test('an invalid container id is refused before any request', async () => {
     const { host, requests } = await startAgent({ '/info': LOGS_INFO });
     await assert.rejects(agentClient.getLogsBefore(host, '-rf', { before: 'x', limit: 1 }), /invalid container id/);
