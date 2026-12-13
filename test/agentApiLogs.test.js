@@ -30,6 +30,7 @@ const tokens = {
   read: db.createApiToken({ name: 'central-read', scope: 'read' }).token,
   logs: db.createApiToken({ name: 'central-logs', scope: 'logs' }).token,
   admin: db.createApiToken({ name: 'central-admin', scope: 'admin' }).token,
+  logs2: db.createApiToken({ name: 'central-logs-2', scope: 'logs' }).token,
 };
 
 test.after(() => {
@@ -368,15 +369,19 @@ test.describe('streams and downloads', () => {
     s.destroy();
   });
 
-  test('at the stream cap every further request gets 429, whoever holds the slots, and nothing is evicted or spawned', async (t) => {
+  test('at the global stream cap every further request gets 429, whoever holds the slots, and nothing is evicted or spawned', async (t) => {
     const { children } = stub(t, 'streamLogs');
     const held = [];
-    for (let i = 0; i < agentLogs.MAX_LOG_STREAMS; i++) held.push(await open('/containers/web/logs'));
+    const fill = async (scope, n) => {
+      for (let i = 0; i < n; i++) held.push(await open('/containers/web/logs', scope));
+    };
+    await fill('logs', agentLogs.MAX_LOG_STREAMS_PER_TOKEN);
+    await fill('admin', agentLogs.MAX_LOG_STREAMS - agentLogs.MAX_LOG_STREAMS_PER_TOKEN);
     await until(() => children.length === agentLogs.MAX_LOG_STREAMS);
-    for (const scope of ['logs', 'admin']) {
+    for (const scope of ['logs2', 'admin']) {
       const over = await get('/containers/web/logs', scope);
       assert.equal(over.status, 429);
-      assert.match(over.body.error, /too many open log streams/);
+      assert.match(over.body.error, /too many open log streams on this agent/);
     }
     assert.equal(children.length, agentLogs.MAX_LOG_STREAMS);
     assert.ok(
@@ -386,10 +391,31 @@ test.describe('streams and downloads', () => {
     assert.equal(held[0].ended, false);
     held[0].destroy();
     await until(() => agentLogs.openCount('stream') === agentLogs.MAX_LOG_STREAMS - 1);
-    const again = await open('/containers/web/logs');
+    const again = await open('/containers/web/logs', 'logs2');
     assert.equal(again.status, 200);
     held.forEach((h) => h.destroy());
     again.destroy();
+  });
+
+  test('one token is refused at its own stream cap while another token can still open a stream', async (t) => {
+    const { children } = stub(t, 'streamLogs');
+    const held = [];
+    for (let i = 0; i < agentLogs.MAX_LOG_STREAMS_PER_TOKEN; i++) held.push(await open('/containers/web/logs'));
+    await until(() => children.length === agentLogs.MAX_LOG_STREAMS_PER_TOKEN);
+    const over = await get('/containers/web/logs');
+    assert.equal(over.status, 429);
+    assert.match(over.body.error, /for this token \(max 24\)/);
+    assert.ok(!over.body.error.includes(tokens.logs));
+    assert.equal(children.length, agentLogs.MAX_LOG_STREAMS_PER_TOKEN);
+    assert.ok(
+      children.every((c) => !c.killed),
+      'nothing was evicted'
+    );
+    const other = await open('/containers/web/logs', 'logs2');
+    assert.equal(other.status, 200);
+    await until(() => children.length === agentLogs.MAX_LOG_STREAMS_PER_TOKEN + 1);
+    held.forEach((h) => h.destroy());
+    other.destroy();
   });
 
   test('a download sends the same bytes, defaults to 5000 lines, audits with the token name, and never heartbeats', async (t) => {
@@ -412,12 +438,19 @@ test.describe('streams and downloads', () => {
     );
   });
 
-  test('downloads are capped and the client disconnecting kills the child', async (t) => {
+  test('downloads are capped per token and in total, and the client disconnecting kills the child', async (t) => {
     const { children } = stub(t, 'downloadLogs');
     const held = [];
-    for (let i = 0; i < agentLogs.MAX_LOG_DOWNLOADS; i++) held.push(await open('/containers/web/logs/download'));
+    for (let i = 0; i < agentLogs.MAX_LOG_DOWNLOADS_PER_TOKEN; i++) held.push(await open('/containers/web/logs/download'));
+    await until(() => children.length === agentLogs.MAX_LOG_DOWNLOADS_PER_TOKEN);
+    const mine = await get('/containers/web/logs/download');
+    assert.equal(mine.status, 429);
+    assert.match(mine.body.error, /for this token \(max 3\)/);
+    held.push(await open('/containers/web/logs/download', 'admin'));
     await until(() => children.length === agentLogs.MAX_LOG_DOWNLOADS);
-    assert.equal((await get('/containers/web/logs/download', 'admin')).status, 429);
+    const total = await get('/containers/web/logs/download', 'logs2');
+    assert.equal(total.status, 429);
+    assert.match(total.body.error, /on this agent \(max 4\)/);
     held[0].destroy();
     await until(() => children[0].killed);
     assert.equal((await open('/containers/web/logs/download')).status, 200);

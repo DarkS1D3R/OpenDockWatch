@@ -5,19 +5,27 @@ const logger = require('./logger');
 // caps are generous; they exist to bound docker children. Why: docs/architecture/server.md#agent-api.
 const MAX_LOG_STREAMS = 32;
 const MAX_LOG_DOWNLOADS = 4;
+// One token's share, below the global cap so it can never take the last slots (never evicts either).
+const MAX_LOG_STREAMS_PER_TOKEN = 24;
+const MAX_LOG_DOWNLOADS_PER_TOKEN = 3;
 // A blank line (never a real log line: --timestamps prefixes every one) keeps a quiet stream from looking dead.
 const HEARTBEAT_MS = 30_000;
 
 const open = new Map(); // cleanup function -> { kind, tokenId, openedAt }
 
-function openCount(kind) {
-  return [...open.values()].filter((meta) => !kind || meta.kind === kind).length;
+function openCount(kind, tokenId) {
+  return [...open.values()].filter((meta) => (!kind || meta.kind === kind) && (tokenId === undefined || meta.tokenId === tokenId)).length;
 }
 
 // Room for one more: never evicts, since one token legitimately holds many streams (several viewers
-// and panes) and replacing one would flap through reconnects. At the cap the caller answers 429.
-function hasRoom(kind) {
-  return openCount(kind) < (kind === 'stream' ? MAX_LOG_STREAMS : MAX_LOG_DOWNLOADS);
+// and panes) and replacing one would flap through reconnects. Returns null, or why the caller answers 429.
+function refusal(kind, tokenId) {
+  const stream = kind === 'stream';
+  const total = stream ? MAX_LOG_STREAMS : MAX_LOG_DOWNLOADS;
+  const mine = stream ? MAX_LOG_STREAMS_PER_TOKEN : MAX_LOG_DOWNLOADS_PER_TOKEN;
+  if (openCount(kind) >= total) return `too many open log ${kind}s on this agent (max ${total}); close a pane and retry`;
+  if (openCount(kind, tokenId) >= mine) return `too many open log ${kind}s for this token (max ${mine}); close a pane and retry`;
+  return null;
 }
 
 // Whole lines only, per stream: stdout and stderr are independent byte streams, and a line split
@@ -43,10 +51,8 @@ function lineWriter(write) {
 function serveLogs(kind, req, res, { tail }) {
   const host = req.odwHost;
   const id = req.params.id;
-  if (!hasRoom(kind)) {
-    const cap = kind === 'stream' ? MAX_LOG_STREAMS : MAX_LOG_DOWNLOADS;
-    return res.status(429).json({ error: `too many open log ${kind}s on this agent (max ${cap}); close a pane and retry` });
-  }
+  const refused = refusal(kind, req.apiToken.id);
+  if (refused) return res.status(429).json({ error: refused });
 
   res.set({ 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' });
   if (kind === 'download') {
@@ -162,5 +168,7 @@ module.exports = {
   lineWriter,
   MAX_LOG_STREAMS,
   MAX_LOG_DOWNLOADS,
+  MAX_LOG_STREAMS_PER_TOKEN,
+  MAX_LOG_DOWNLOADS_PER_TOKEN,
   HEARTBEAT_MS,
 };
