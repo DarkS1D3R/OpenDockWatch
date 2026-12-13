@@ -288,12 +288,28 @@ test.describe('Settings > Hosts with agent hosts', () => {
     assert.equal(local.status, 200);
   });
 
-  test('the address can also be given as an agentUrl, and the port defaults to 3000', async () => {
+  test('address + https with a blank port stores :443, and http stores :3000', async () => {
+    for (const port of [undefined, '', null]) {
+      fs.writeFileSync(HOSTS_PATH, '[]');
+      const res = await adminSession
+        .post('/api/settings/hosts')
+        .send({ id: 'edge-03', type: 'agent', address: 'edge-03.example.com', port, https: true, token });
+      assert.equal(res.status, 200, JSON.stringify(port));
+      assert.equal(res.body.find((h) => h.id === 'edge-03').agentUrl, 'https://edge-03.example.com:443');
+    }
+    fs.writeFileSync(HOSTS_PATH, '[]');
+    const plain = await adminSession
+      .post('/api/settings/hosts')
+      .send({ id: 'edge-04', type: 'agent', address: 'edge-04.example.com', port: '', https: false, allowInsecure: true, token });
+    assert.equal(plain.body.find((h) => h.id === 'edge-04').agentUrl, 'http://edge-04.example.com:3000');
+  });
+
+  test('the address can also be given as an agentUrl, and the port defaults by scheme', async () => {
     const res = await adminSession
       .post('/api/settings/hosts')
       .send({ id: 'edge-02', type: 'agent', agentUrl: 'https://edge-02.example.com', token });
     assert.equal(res.status, 200);
-    assert.equal(res.body.find((h) => h.id === 'edge-02').agentUrl, 'https://edge-02.example.com:3000');
+    assert.equal(res.body.find((h) => h.id === 'edge-02').agentUrl, 'https://edge-02.example.com:443');
   });
 
   test('validation: address, port, token format, fingerprint, type, duplicate id', async () => {

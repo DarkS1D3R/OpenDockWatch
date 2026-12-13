@@ -8,7 +8,8 @@ import {
   hostAddressLabel,
   insecureBlocked,
   INSECURE_TITLE,
-  DEFAULT_AGENT_PORT,
+  defaultPortFor,
+  portAfterHttpsToggle,
 } from '../lib/hostForm.js';
 import ConfirmButton from './ConfirmButton.js';
 
@@ -30,7 +31,6 @@ export default {
       replacingToken: false, // an edit shows "token set" until Replace is pressed
       testingHostId: null,
       hostTestResults: {}, // hostId -> { ok, message }; 'new' and 'edit' hold the form's draft tests
-      defaultPort: DEFAULT_AGENT_PORT,
       insecureTitle: INSECURE_TITLE,
     };
   },
@@ -156,6 +156,11 @@ export default {
         this.testingHostId = null;
       }
     },
+    defaultPortFor,
+    onHttpsToggle(draft, key, https) {
+      draft.port = portAfterHttpsToggle(draft.port, https);
+      this.clearDraftResult(key);
+    },
     clearDraftResult(key) {
       this.hostTestResults = { ...this.hostTestResults, [key]: null };
     },
@@ -191,10 +196,10 @@ export default {
             </label>
             <label class="modal-field">
               Port
-              <input type="number" min="1" max="65535" v-model="editHostDraft.port" :placeholder="String(defaultPort)" @input="clearDraftResult('edit')" />
+              <input type="number" min="1" max="65535" v-model="editHostDraft.port" :placeholder="String(defaultPortFor(editHostDraft.https))" @input="clearDraftResult('edit')" />
             </label>
             <label class="checkbox-label">
-              <input type="checkbox" v-model="editHostDraft.https" @change="clearDraftResult('edit')" /> Use HTTPS
+              <input type="checkbox" v-model="editHostDraft.https" @change="onHttpsToggle(editHostDraft, 'edit', $event.target.checked)" /> Use HTTPS
             </label>
             <label v-if="!editHostDraft.https" class="checkbox-label">
               <input type="checkbox" v-model="editHostDraft.allowInsecure" @change="clearDraftResult('edit')" /> Allow plain HTTP (trusted network only)
@@ -277,10 +282,10 @@ export default {
         </label>
         <label class="modal-field">
           Port
-          <input type="number" min="1" max="65535" v-model="newHost.port" :placeholder="String(defaultPort)" @input="clearDraftResult('new')" />
+          <input type="number" min="1" max="65535" v-model="newHost.port" :placeholder="String(defaultPortFor(newHost.https))" @input="clearDraftResult('new')" />
         </label>
         <label class="checkbox-label">
-          <input type="checkbox" v-model="newHost.https" @change="clearDraftResult('new')" /> Use HTTPS
+          <input type="checkbox" v-model="newHost.https" @change="onHttpsToggle(newHost, 'new', $event.target.checked)" /> Use HTTPS
         </label>
         <label v-if="!newHost.https" class="checkbox-label">
           <input type="checkbox" v-model="newHost.allowInsecure" @change="clearDraftResult('new')" /> Allow plain HTTP (trusted network only)

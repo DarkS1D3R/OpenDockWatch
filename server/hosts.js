@@ -71,9 +71,10 @@ function isAgentHost(host) {
 }
 
 const DEFAULT_AGENT_PORT = 3000;
+const DEFAULT_HTTPS_PORT = 443;
 
 // Strict on purpose: the token is sent to whatever this names. Returns { url } in canonical form
-// (scheme://host:port, no path) or { error }. The port defaults to 3000 when the input has none.
+// (scheme://host:port, no path) or { error }. No port means 443 for https and 3000 (the agent's own) for http.
 function parseAgentUrl(input) {
   if (typeof input !== 'string' || !input.trim()) return { error: 'agentUrl is required' };
   const raw = input.trim();
@@ -90,7 +91,8 @@ function parseAgentUrl(input) {
   }
   // The parser's reading must be the one that was matched, so nothing can be re-interpreted into another host.
   if (!parsed.hostname || parsed.hostname !== match[2].toLowerCase()) return { error: 'agentUrl needs a plain host name or IP address' };
-  const port = match[3] === undefined ? DEFAULT_AGENT_PORT : Number(match[3]);
+  const secure = match[1].toLowerCase() === 'https';
+  const port = match[3] === undefined ? (secure ? DEFAULT_HTTPS_PORT : DEFAULT_AGENT_PORT) : Number(match[3]);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return { error: 'agentUrl port must be 1 to 65535' };
   return { url: `${parsed.protocol}//${parsed.hostname}:${port}` };
 }

@@ -1,5 +1,17 @@
 // Pure helpers for the Settings > Hosts form: agent host drafts, request bodies and the one-line texts.
 export const DEFAULT_AGENT_PORT = 3000;
+export const DEFAULT_HTTPS_PORT = 443;
+
+// The port a blank field means: 443 behind TLS (a reverse proxy), the agent's own 3000 over plain HTTP.
+export function defaultPortFor(https) {
+  return https ? DEFAULT_HTTPS_PORT : DEFAULT_AGENT_PORT;
+}
+
+// After the HTTPS toggle: a port still at the other scheme's default follows it; blank or typed ports stay.
+export function portAfterHttpsToggle(port, https) {
+  const other = defaultPortFor(!https);
+  return port !== '' && port !== null && port !== undefined && Number(port) === other ? defaultPortFor(https) : port;
+}
 
 export function emptyHostDraft() {
   return {
@@ -35,7 +47,7 @@ export function agentBody(draft) {
   const body = {
     type: 'agent',
     address: String(draft.address || '').trim(),
-    port: Number(draft.port) || DEFAULT_AGENT_PORT,
+    port: Number(draft.port) || defaultPortFor(!!draft.https),
     https: !!draft.https,
   };
   body.allowInsecure = !draft.https && !!draft.allowInsecure;

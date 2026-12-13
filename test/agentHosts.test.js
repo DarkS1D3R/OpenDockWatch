@@ -14,8 +14,10 @@ const hostDriver = require('../server/hostDriver');
 const { parseAgentUrl, hasLocalHost, isAgentHost, insecureTransportError } = hosts;
 
 test.describe('agent URL validation', () => {
-  test('accepts http and https, and defaults the port to 3000', () => {
+  test('accepts http and https, and defaults a missing port by scheme', () => {
     assert.deepEqual(parseAgentUrl('http://edge-01.example.com'), { url: 'http://edge-01.example.com:3000' });
+    assert.deepEqual(parseAgentUrl('https://edge-01.example.com'), { url: 'https://edge-01.example.com:443' });
+    assert.deepEqual(parseAgentUrl('HTTPS://[::1]'), { url: 'https://[::1]:443' });
     assert.deepEqual(parseAgentUrl('https://edge-01.example.com:8443'), { url: 'https://edge-01.example.com:8443' });
     assert.deepEqual(parseAgentUrl('  http://10.0.0.5:3000/  '), { url: 'http://10.0.0.5:3000' });
     assert.deepEqual(parseAgentUrl('http://[::1]:3100'), { url: 'http://[::1]:3100' });

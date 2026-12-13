@@ -25,7 +25,22 @@ test('agentBody leaves a blank token out, so an edit keeps the stored one', () =
   assert.equal(m.agentBody({ ...draft, https: false, allowInsecure: true }).allowInsecure, true);
   assert.equal(m.agentBody({ ...draft, https: true, allowInsecure: true }).allowInsecure, false, 'https never carries the opt-in');
   assert.equal(m.agentBody({ ...draft, token: 'odw_x' }).token, 'odw_x');
-  assert.equal(m.agentBody({ ...draft, port: '' }).port, 3000);
+  assert.equal(m.agentBody({ ...draft, port: '', https: false }).port, 3000);
+  assert.equal(m.agentBody({ ...draft, port: '' }).port, 443, 'a blank port with HTTPS on means 443');
+});
+
+test('defaultPortFor follows the HTTPS toggle', () => {
+  assert.equal(m.defaultPortFor(true), 443);
+  assert.equal(m.defaultPortFor(false), 3000);
+});
+
+test('portAfterHttpsToggle moves only a port still at the other scheme default', () => {
+  assert.equal(m.portAfterHttpsToggle(3000, true), 443);
+  assert.equal(m.portAfterHttpsToggle('3000', true), 443);
+  assert.equal(m.portAfterHttpsToggle(443, false), 3000);
+  assert.equal(m.portAfterHttpsToggle(8443, true), 8443, 'a typed port is kept');
+  assert.equal(m.portAfterHttpsToggle(443, true), 443);
+  assert.equal(m.portAfterHttpsToggle('', true), '', 'blank stays blank (the placeholder follows instead)');
 });
 
 test('agentTestMessage names the version, engine and token scope', () => {

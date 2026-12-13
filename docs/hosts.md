@@ -183,7 +183,7 @@ What the streams need from any proxy:
 ## Adding the agent on the central
 
 1. Give the central a `SECRETS_KEY` in its `.env` (64 hex characters; `.env.example` shows how to generate one) and restart it. The central has to send the token, so it keeps it in `config/secrets.json`, encrypted under that key and never shown again. Back the key up: a lost key means entering each token again.
-2. Open Settings > Hosts, switch the form to **OpenDockWatch agent (API)** and enter the address (IP or domain), the port (3000, `AGENT_PORT`, or 443 behind a reverse proxy), whether to use HTTPS, and the token.
+2. Open Settings > Hosts, switch the form to **OpenDockWatch agent (API)** and enter the address (IP or domain), the port (3000 or `AGENT_PORT`, or 443 behind a reverse proxy; left blank it is 443 with HTTPS and 3000 without), whether to use HTTPS, and the token.
 3. Press **Test connection**. It checks the values before anything is saved and reports the agent's version, engine and token scope, or the reason it failed.
 4. Save. The Hosts tab marks the host **API** and the host card shows the agent's version.
 

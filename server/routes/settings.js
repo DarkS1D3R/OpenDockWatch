@@ -9,7 +9,6 @@ const {
   isAgentHost,
   parseAgentUrl,
   insecureTransportError,
-  DEFAULT_AGENT_PORT,
 } = require('../hosts');
 const secrets = require('../secrets');
 const agentClient = require('../agentClient');
@@ -323,10 +322,11 @@ function agentUrlFromBody(body) {
   if (typeof body.address !== 'string' || !body.address.trim()) return { error: 'address is required' };
   let address = body.address.trim();
   if (/^[0-9a-fA-F:.]+$/.test(address) && address.includes(':')) address = `[${address}]`;
-  let port = body.port;
-  if (port === undefined || port === null || port === '') port = DEFAULT_AGENT_PORT;
-  if (!/^\d{1,5}$/.test(String(port))) return { error: 'port must be a whole number from 1 to 65535' };
-  const parsed = parseAgentUrl(`${body.https === true ? 'https' : 'http'}://${address}:${Number(port)}`);
+  const port = body.port;
+  const blank = port === undefined || port === null || port === '';
+  if (!blank && !/^\d{1,5}$/.test(String(port))) return { error: 'port must be a whole number from 1 to 65535' };
+  // A blank port is left off so parseAgentUrl picks the scheme's default (443 for https, 3000 for http).
+  const parsed = parseAgentUrl(`${body.https === true ? 'https' : 'http'}://${address}${blank ? '' : `:${Number(port)}`}`);
   return parsed.error ? { error: parsed.error } : { agentUrl: parsed.url };
 }
 
