@@ -307,21 +307,22 @@ export default {
   },
   template: `
     <div class="logs-tab-wrap" ref="wrap" :style="{ height: wrapHeightPx + 'px' }">
-      <div class="logs-tab-list">
-        <div class="logs-tab-viewmode">
+      <!-- Sits in the root's subbar, where List/Flow sit on Containers; deferred because the slot renders in the same pass. -->
+      <Teleport defer to="#subbar-logs-slot">
+        <div class="view-toggle" role="group" aria-label="Log panes">
           <button
-            class="small-btn"
             :class="{ active: viewMode === 'single' }" :aria-pressed="String(viewMode === 'single')"
             @click="setViewMode('single')"
             title="One pane - click a container to swap it in"
           >Single</button>
           <button
-            class="small-btn"
             :class="{ active: viewMode === 'multi' }" :aria-pressed="String(viewMode === 'multi')"
             @click="setViewMode('multi')"
             :title="'Up to ' + maxPanes + ' panes side by side, synced by timestamp'"
           >Multi</button>
         </div>
+      </Teleport>
+      <div class="logs-tab-list">
         <button
           class="small-btn logs-tab-wrap-toggle"
           :class="{ active: wrapLines }" :aria-pressed="String(wrapLines)"
