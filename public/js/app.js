@@ -777,6 +777,7 @@ const app = createApp({
               :can-act="canAct"
               :can-logs="canLogs"
               :host-mem-total-bytes="hostInfo ? hostInfo.memTotalBytes : null"
+              :host-id="selectedHostId"
               @select="selectContainerById"
               @action="doAction"
               @group-action="doGroupAction"

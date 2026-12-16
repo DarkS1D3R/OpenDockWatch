@@ -1102,6 +1102,26 @@ table.containers td:nth-child(7) {
   font-weight: 600;
   white-space: nowrap;
 }
+.problem-dismiss,
+.problem-dismiss:hover:not(:disabled):not(.active) {
+  margin-left: 5px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0.65;
+}
+.problem-dismiss:hover,
+.problem-dismiss:focus-visible {
+  opacity: 1;
+}
+.container-list-problem-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .problem-chip.problem-critical {
   color: var(--unhealthy);
   background: color-mix(in srgb, var(--unhealthy) 14%, transparent);
