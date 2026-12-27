@@ -803,6 +803,75 @@ button {
   padding: 6px 10px;
   font-size: 14px;
 }
+/* Themed dropdowns. Browsers without base-select keep their native popup.
+   See docs/architecture/frontend.md "Dropdowns". */
+@supports (appearance: base-select) {
+  select,
+  ::picker(select) {
+    appearance: base-select;
+  }
+  select {
+    align-items: center;
+    gap: 8px;
+    min-height: 32px;
+    line-height: 1.25;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background 0.15s ease,
+      border-color 0.15s ease;
+  }
+  select:hover:not(:disabled),
+  select:open {
+    border-color: var(--accent);
+    background: var(--raised);
+  }
+  select:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+  select::picker-icon {
+    content: '';
+    flex: none;
+    width: 6px;
+    height: 6px;
+    margin: -3px 2px 0 auto;
+    border: solid var(--muted);
+    border-width: 0 1.5px 1.5px 0;
+    rotate: 45deg;
+  }
+  ::picker(select) {
+    margin: 4px 0;
+    padding: 4px;
+    max-height: 320px;
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: 0 8px 24px rgba(var(--shadow-rgb), 0.35);
+  }
+  option {
+    gap: 8px;
+    min-height: 0;
+    padding: 6px 10px 6px 8px;
+    border-radius: 6px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  option:hover:not(:disabled),
+  option:focus-visible {
+    background: rgba(var(--tint-rgb), 0.08);
+    outline: none;
+  }
+  option:checked {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  option:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+}
 button {
   cursor: pointer;
   transition:

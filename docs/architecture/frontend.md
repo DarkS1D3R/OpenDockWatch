@@ -29,6 +29,7 @@ Design rationale for OpenDockWatch's `public/**`: the _why_ behind non-obvious d
 - [Pause and the match strip](#pause-and-the-match-strip)
 - [Log viewer colours](#log-viewer-colours)
 - [App theme](#app-theme)
+- [Dropdowns](#dropdowns)
 - [Type scale](#type-scale)
 - [Resources tab](#resources-tab)
 - [Hosts tab](#hosts-tab)
@@ -209,6 +210,10 @@ Two things about it are easy to get wrong. `normalizeOpenPanes` **validates on t
 ## App theme
 
 **The app theme** (`lib/appTheme.js`, Settings → Appearance → Theme) is Dark, Light or Match system, in `localStorage` under `odw:appTheme`, applied as `data-theme` on the root. **Dark is the default, not system**: an existing install should not change colour under anyone who never asked. The light block in `style.css` overrides the same custom properties `:root` declares and nothing else — every rule in the file reads tokens, which is why the one-off literals that used to sit in individual rules (`#23262e` hover, `#202535` selected row, the `rgba(255,255,255,…)` hairlines and the black shadows, now `--tint-rgb`/`--shadow-rgb`) were all lifted into `:root` first. **It is deliberately not white**: page `#e2e6eb`, panels a step lighter at `#eceff3`, so a dashboard left open all day doesn't glare. Every hue is a darker step than its dark twin, chosen so each clears 4.5:1 as text on `--panel`, since `--ok`/`--warn`/`--accent` are used as text in ~100 rules and the dark values drop to ~2.3:1 on a light surface. **`theme-boot.js` is a classic script in `<head>` of both pages**, not a module: modules are deferred, so a light-theme user would see a dark flash on every load. It cannot import `appTheme.js`, so it restates the storage key and the resolution rule, and `test/appTheme.test.js` runs it in a `vm` sandbox against `resolveScheme` for every stored value and system preference. **Cytoscape cannot read CSS custom properties** — its stylesheet is plain values on a canvas — so `graph/style.js` is `cyStyleFor(scheme)` over `GRAPH_PALETTES`, and `applyAppTheme` dispatches `odw:themechange` (only on a real change) which `FlowView` answers with `restyleGraph`. `FlowView` is `v-show`, so it is mounted to hear a switch made in Settings. The node overlay (`nodeHtmlLabel`) is DOM and follows the properties on its own — which is why its CPU/RAM bars now say `var(--accent)`/`var(--seq-mem)` rather than interpolating a hex. `CY_STYLE` remains as `cyStyleFor('dark')` for the tests. "Match system" re-applies on an OS-level switch through `watchSystemScheme`, started and stopped by the root.
+
+## Dropdowns
+
+**Every dropdown is a plain `<select>`, themed through `appearance: base-select` rather than replaced by a component.** That keeps the browser's own keyboard handling, type-ahead and screen reader support, and needs no JavaScript. The rules sit inside `@supports`, so a browser without it keeps its native popup. While the popup is open, focus is on an `<option>`, not the `<select>`, so a global key handler that ignores fields must list `OPTION` too: otherwise Escape would close Settings along with the popup, and Space would pause a log pane.
 
 ## Type scale
 

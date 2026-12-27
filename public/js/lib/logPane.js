@@ -23,7 +23,7 @@ export function dragHeight({ startHeight, startY, clientY, minHeight, maxHeight 
   return clampPaneHeight(startHeight - (clientY - startY), { minHeight, maxHeight });
 }
 
-const TYPING_TAGS = ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'];
+const TYPING_TAGS = ['INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'BUTTON'];
 
 // The listener is on `document` so a pane needs no focus first, which is why this has to be
 // careful: it is the only thing stopping space from failing to type in the filter box, failing to

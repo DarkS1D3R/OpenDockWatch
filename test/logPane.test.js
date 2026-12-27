@@ -109,7 +109,7 @@ test('shouldTogglePause', async (t) => {
 
   // The listener is on document, so without this the filter box could not contain a space.
   await t.test('ignores space typed into a field, a control, or contenteditable', () => {
-    for (const tagName of ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON']) {
+    for (const tagName of ['INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'BUTTON']) {
       assert.equal(logPane.shouldTogglePause(key({ target: { tagName } })), false, `${tagName} should keep its own space`);
     }
     assert.equal(logPane.shouldTogglePause(key({ target: { tagName: 'DIV', isContentEditable: true } })), false);
