@@ -120,7 +120,9 @@ function markUnreachable(snapshot, host, wasReachable) {
 }
 
 const healthFailing = new Set(); // hostIds whose Podman health read is failing - see pollHost
-async function pollHost(host) {
+// `pollState.stopped` is re-checked after every await: a host removed or edited mid-poll fails its calls,
+// and recording that would alert on a host that is gone. See docs/architecture/server.md#metricscollectorjs.
+async function pollHost(host, pollState = { stopped: false }) {
   const prev = snapshots.get(host.id);
   // No in-memory prev on a cold start (process restart, or a host just added) - defaulting to true
   // there silently swallowed the recovery transition whenever the process restarted mid-outage, so
@@ -153,9 +155,10 @@ async function pollHost(host) {
   // answer for free. The asymmetry is the point: against a host that *is* down, one probe failing
   // fast is cheaper than three calls each waiting out their own timeout, so the probe stays for
   // exactly that case and a host stuck offline never advances past this line.
-  if (!wasReachable && !(await hostDriver.checkHost(host))) {
-    markUnreachable(snapshot, host, wasReachable);
-    return;
+  if (!wasReachable) {
+    const answered = await hostDriver.checkHost(host);
+    if (pollState.stopped) return;
+    if (!answered) return markUnreachable(snapshot, host, wasReachable);
   }
 
   // Both read before the await so they reflect this poll's start, and both kept in the settle list
@@ -174,6 +177,7 @@ async function pollHost(host) {
     streamed || hostDriver.getStats(host),
     cachedInfo || hostDriver.getHostInfo(host),
   ]);
+  if (pollState.stopped) return;
   const failure = results.find((r) => r.status === 'rejected');
 
   // Only the calls that actually reached the daemon count towards reachability. A value served
@@ -217,7 +221,7 @@ async function pollHost(host) {
     const byId = new Map(containers.map((c) => [c.id, c]));
     hostDriver
       .refreshPodmanHealth(host, containers, ({ id, status }) => {
-        if (byId.has(id)) eventWatcher.ingestEvent(eventWatcher.healthTransitionEvent(host, byId.get(id), status));
+        if (!pollState.stopped && byId.has(id)) eventWatcher.ingestEvent(eventWatcher.healthTransitionEvent(host, byId.get(id), status));
       })
       .then(() => healthFailing.delete(host.id))
       .catch((err) => {
@@ -337,7 +341,9 @@ async function pollDiskUsage(host, diskState) {
   if (!snapshot || !snapshot.reachable) return;
   const startedAt = Date.now();
   try {
-    snapshot.diskUsage = await hostDriver.getDiskUsage(host);
+    const rows = await hostDriver.getDiskUsage(host);
+    if (diskState.stopped) return;
+    snapshot.diskUsage = rows;
     snapshot.diskUsageError = null;
     diskState.lastDurationMs = Date.now() - startedAt;
     if (diskState.failures > 0) {
@@ -350,6 +356,7 @@ async function pollDiskUsage(host, diskState) {
     }
     alerts.handleDiskUsage({ hostId: host.id, hostName: host.name || host.id, rows: snapshot.diskUsage });
   } catch (err) {
+    if (diskState.stopped) return;
     diskState.lastDurationMs = Date.now() - startedAt;
     diskState.failures += 1;
     // Kept on the snapshot so the UI can say the measurement failed rather than render an empty
@@ -373,7 +380,7 @@ function scheduleHostPolling(host, pollState, afterFirstPoll = () => {}) {
     if (pollState.stopped) return;
     const startedAt = Date.now();
     try {
-      await pollHost(host);
+      await pollHost(host, pollState);
     } catch (err) {
       // pollHost catches its own docker failures, so reaching here means a db/alerts error threw.
       // Swallowing it here matters: an unhandled rejection out of a setTimeout callback is a

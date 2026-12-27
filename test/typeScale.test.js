@@ -15,7 +15,6 @@ const LOG_HEADER_EXEMPT = [
   '.log-filter-icon',
   '.filter-clear-btn',
   '.log-download-btn .btn-icon',
-  '.log-pause-btn .btn-icon',
   '.search-hits-box',
   '.search-hits-btn',
   '.log-level-toggle button',

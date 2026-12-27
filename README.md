@@ -113,7 +113,7 @@ npm run hash-password -- "your-password"
 npm start                                   # http://localhost:3000
 ```
 
-In `.env`, set `AUTH_USER`, `AUTH_PASS_HASH` (the hash output) and a random `SESSION_SECRET`. For a read-only login, also set `VIEWER_USER` / `VIEWER_PASS_HASH`.
+In `.env`, set `AUTH_USER`, `AUTH_PASS_HASH` (the hash output) and a random `SESSION_SECRET` (the server won't start without one). For a read-only login, also set `VIEWER_USER` / `VIEWER_PASS_HASH`.
 
 ## Hosts
 

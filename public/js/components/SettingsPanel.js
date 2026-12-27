@@ -37,7 +37,7 @@ export default {
     this._restoreFocus = rememberFocus();
     this._onKeydown = (event) => {
       if (event.key !== 'Escape' || modalOpenAbove(this.$el)) return;
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement && document.activeElement.tagName)) return;
+      if (['INPUT', 'TEXTAREA', 'SELECT', 'OPTION'].includes(document.activeElement && document.activeElement.tagName)) return;
       this.$emit('close');
     };
     window.addEventListener('keydown', this._onKeydown);

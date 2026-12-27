@@ -167,10 +167,11 @@ async function handleComposeGroup(req, res, { username }) {
 
   if (hosts.isAgentHost(host)) return forwardToAgent(req, res, { host, project, action, groupContainers, username });
 
+  const scriptPath = await composeScripts.resolveScript(composeScripts.scriptsDir(), host, project, action);
+  // After the last await before the start, or two quick requests both pass it and run the script twice.
   if (composeScripts.isRunning(host.id, project)) {
     return res.status(409).json({ error: `a script is still running for ${project}` });
   }
-  const scriptPath = await composeScripts.resolveScript(composeScripts.scriptsDir(), host, project, action);
   if (scriptPath) {
     const run = startComposeScript(host, project, action, scriptPath, groupContainers, username);
     return res.status(202).json({ project, action, script: composeScripts.publicRun(run) });

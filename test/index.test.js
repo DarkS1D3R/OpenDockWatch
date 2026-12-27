@@ -31,7 +31,7 @@ const TEST_DB_PATH = path.join(os.tmpdir(), `opendockwatch-index-test-${process.
 process.env.OPENDOCKWATCH_DB_PATH = TEST_DB_PATH;
 
 const request = require('supertest');
-const { app, api, requestTimeout, requireHost, clientErrorStatus, slowThresholdFor } = require('../server/index');
+const { app, api, requestTimeout, requireHost, clientErrorStatus, slowThresholdFor, resolveSessionSecret } = require('../server/index');
 const { loggableUrl } = require('../server/routes/middleware');
 const { loadHosts } = require('../server/hosts');
 const express = require('express');
@@ -996,6 +996,15 @@ test('POST /hosts/:hostId/compose/:project/:action - a compose script replaces t
     assert.equal(pending.length, 0);
   });
 
+  await t.test('two requests at the same moment start the script once', async (t2) => {
+    const { pending, finish } = mockScripted(t2);
+    const admin = await loginAs(ADMIN_USER, ADMIN_PASSWORD);
+    const both = await Promise.all([1, 2].map(() => admin.post(`/api/hosts/${host.id}/compose/shop/stop`)));
+    assert.deepEqual(both.map((r) => r.status).sort(), [202, 409]);
+    assert.equal(pending.length, 1);
+    finish({ exitCode: 0 });
+  });
+
   await t.test('the status route reports the last run, admin only', async (t2) => {
     const { finish } = mockScripted(t2);
     const admin = await loginAs(ADMIN_USER, ADMIN_PASSWORD);
@@ -1881,4 +1890,56 @@ test('the agent API is not mounted unless AGENT_ENABLED=true', async () => {
 
 test('without AGENT_PORT there is no separate agent listener', () => {
   assert.equal(require('../server/index').agentApp, null);
+});
+
+test('a state-changing request from another site or port is refused', async (t) => {
+  const admin = await loginAs(ADMIN_USER, ADMIN_PASSWORD);
+  const host = loadHosts().find((h) => !h.dockerHost);
+  const stop = (headers) => admin.post(`/api/hosts/${host.id}/containers/abc123/stop`).set({ Host: 'dockerhost:3000', ...headers });
+
+  await t.test('and never reaches docker', async (t2) => {
+    const action = t2.mock.method(docker, 'containerAction', async () => {});
+    for (const headers of [
+      { 'Sec-Fetch-Site': 'same-site' },
+      { 'Sec-Fetch-Site': 'cross-site' },
+      { Origin: 'http://dockerhost:8080' },
+      { Origin: 'http://evil.example' },
+      { Origin: 'null' },
+    ]) {
+      assert.equal((await stop(headers)).status, 403, JSON.stringify(headers));
+    }
+    assert.equal(action.mock.callCount(), 0);
+  });
+
+  await t.test('while the app itself and non-browser clients get through', async (t2) => {
+    t2.mock.method(docker, 'containerAction', async () => {});
+    for (const headers of [
+      {},
+      { Origin: 'http://dockerhost:3000' },
+      { 'Sec-Fetch-Site': 'same-origin' },
+      // Over https the browser's own verdict wins, so a proxy that rewrites Host is no problem.
+      { 'Sec-Fetch-Site': 'same-origin', Origin: 'https://odw.example.com' },
+      { Host: 'dockerhost', Origin: 'http://dockerhost' },
+      { Host: 'dockerhost:80', Origin: 'http://dockerhost' },
+    ]) {
+      assert.equal((await stop(headers)).status, 200, JSON.stringify(headers));
+    }
+  });
+
+  await t.test('login and logout are covered, and reads are not affected', async () => {
+    const foreign = { Host: 'dockerhost:3000', Origin: 'http://dockerhost:8080' };
+    assert.equal((await request(app).post('/login').set(foreign).send({ username: ADMIN_USER, password: ADMIN_PASSWORD })).status, 403);
+    assert.equal((await admin.post('/logout').set(foreign)).status, 403);
+    assert.equal((await admin.get('/api/session').set(foreign)).status, 200, 'still logged in');
+  });
+});
+
+test('resolveSessionSecret never falls back to a publicly known secret', () => {
+  assert.equal(resolveSessionSecret({ SESSION_SECRET: 'mine', NODE_ENV: 'production' }), 'mine');
+  for (const SESSION_SECRET of [undefined, '', 'change-me']) {
+    assert.throws(() => resolveSessionSecret({ SESSION_SECRET, NODE_ENV: 'production' }), /SESSION_SECRET/);
+    const dev = resolveSessionSecret({ SESSION_SECRET });
+    assert.match(dev, /^[0-9a-f]{64}$/);
+    assert.notEqual(dev, resolveSessionSecret({ SESSION_SECRET }), 'random per run');
+  }
 });

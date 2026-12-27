@@ -737,6 +737,8 @@ const app = createApp({
             @click="setView(v.id)"
           >{{ v.label }}</button>
         </div>
+        <!-- LogsView teleports its Single/Multi toggle here, so it sits where List/Flow do. -->
+        <div v-if="view === 'logs'" id="subbar-logs-slot"></div>
         <div v-if="showStateFilter" class="view-toggle subbar-filter" role="group" aria-label="Show containers">
           <button :class="{active: stateFilter==='all'}" :aria-pressed="String(stateFilter==='all')" @click="stateFilter='all'">All</button>
           <button :class="{active: stateFilter==='running'}" :aria-pressed="String(stateFilter==='running')" @click="stateFilter='running'">Running</button>
@@ -777,6 +779,7 @@ const app = createApp({
               :can-act="canAct"
               :can-logs="canLogs"
               :host-mem-total-bytes="hostInfo ? hostInfo.memTotalBytes : null"
+              :host-id="selectedHostId"
               @select="selectContainerById"
               @action="doAction"
               @group-action="doGroupAction"

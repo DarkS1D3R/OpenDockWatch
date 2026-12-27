@@ -23,6 +23,12 @@ import LogMatchPane from './LogMatchPane.js';
 // rather than moving into LogMatchPane with the strip's own bounds: this component is the only one
 // that can measure the body, and it tells the strip what it may take via maxHeightFor below.
 const MIN_LOG_BODY_PX = 120;
+const LEVELS = [
+  { key: 'error', label: 'Error' },
+  { key: 'warn', label: 'Warn' },
+  { key: 'info', label: 'Info' },
+  { key: 'debug', label: 'Debug' },
+];
 
 // The full-size log panel: level/filter/tail controls, download, fullscreen, and the streamed
 // log body. Also renders `embedded` in LogsView's multi-pane grid (fullscreen/wrap/close/sync
@@ -62,6 +68,7 @@ export default {
       targetLineId: null,
       filter: '',
       regexMode: false,
+      levelOptions: LEVELS,
       levels: { error: true, warn: true, info: true, debug: true },
       lines: [],
       atBottom: true,
@@ -89,7 +96,7 @@ export default {
       // matches only via matchLines. Typing a new filter term drops back out of it (see the filter
       // watcher); clearing the filter entirely just turns searchActive off, which hides all of it.
       revealAll: false,
-      // Manual pause (space bar / the header button), distinct from `suspended` above: the stream
+      // Manual pause (space bar / the status badge), distinct from `suspended` above: the stream
       // stays connected and its lines are buffered off-screen in _pendingLines, so resuming shows
       // what arrived rather than re-tailing. Dropping the connection would cost a re-tail instead.
       paused: false,
@@ -638,6 +645,13 @@ export default {
     toggleLevel(level) {
       this.levels = { ...this.levels, [level]: !this.levels[level] };
     },
+    // Focus goes back to the button, or it would drop to <body> with the menu that held it.
+    closeLevelsMenu(e) {
+      if (!this.levelsMenuOpen) return;
+      e.stopPropagation();
+      this.levelsMenuOpen = false;
+      this.$refs.levelsMenuBtn.focus();
+    },
     // Closes the compact level dropdown on an outside click - clicks on the menu itself or its
     // toggle button are excluded so ticking several levels in a row doesn't close it after each one.
     onDocumentClick(e) {
@@ -692,30 +706,48 @@ export default {
       <div class="log-panel-header">
         <strong class="log-panel-name" :title="containerName">{{ containerName }}</strong>
         <div class="log-panel-statusline">
-          <span class="log-status-badge" :class="statusBadge.cls" :title="statusBadge.title">{{ statusBadge.text }}</span>
+          <button
+            type="button"
+            class="log-status-badge"
+            :class="statusBadge.cls"
+            :aria-pressed="String(paused)"
+            :aria-label="'Pause log: ' + statusBadge.text"
+            :title="statusBadge.title"
+            @click="togglePause"
+          >{{ statusBadge.text }}</button>
           <div class="log-panel-controls">
-          <div class="log-level-toggle log-level-toggle-full">
-            <button :class="{active: levels.error}" :aria-pressed="String(levels.error)" class="level-error" @click="toggleLevel('error')">Error</button>
-            <button :class="{active: levels.warn}" :aria-pressed="String(levels.warn)" class="level-warn" @click="toggleLevel('warn')">Warn</button>
-            <button :class="{active: levels.info}" :aria-pressed="String(levels.info)" class="level-info" @click="toggleLevel('info')">Info</button>
-            <button :class="{active: levels.debug}" :aria-pressed="String(levels.debug)" class="level-debug" @click="toggleLevel('debug')">Debug</button>
-          </div>
-          <div class="log-level-toggle-compact" ref="levelsMenuWrap">
+          <div class="log-level-toggle log-level-toggle-full" role="group" aria-label="Log levels">
             <button
-              class="small-btn"
-              :class="{ active: levelsMenuOpen }" :aria-expanded="String(levelsMenuOpen)"
+              v-for="l in levelOptions"
+              :key="l.key"
+              type="button"
+              :class="['level-' + l.key, { active: levels[l.key] }]"
+              :aria-pressed="String(levels[l.key])"
+              :title="(levels[l.key] ? 'Hide ' : 'Show ') + l.label.toLowerCase() + ' lines'"
+              @click="toggleLevel(l.key)"
+            ><span class="level-dot" aria-hidden="true"></span>{{ l.label }}</button>
+          </div>
+          <div class="log-level-toggle-compact" ref="levelsMenuWrap" @keydown.escape="closeLevelsMenu">
+            <button
+              ref="levelsMenuBtn"
+              class="small-btn log-levels-btn"
+              :aria-expanded="String(levelsMenuOpen)"
               @click="levelsMenuOpen = !levelsMenuOpen"
               title="Log level filters"
             >
-              ☰ Levels
+              <span class="level-dots" aria-hidden="true"><span v-for="l in levelOptions" :key="l.key" class="level-dot" :class="['level-' + l.key, { on: levels[l.key] }]"></span></span>
+              <span class="log-levels-label">Levels</span>
             </button>
-            <div v-if="levelsMenuOpen" class="log-levels-menu">
-              <div class="log-level-toggle log-level-toggle-stacked">
-                <button :class="{active: levels.error}" :aria-pressed="String(levels.error)" class="level-error" @click="toggleLevel('error')">Error</button>
-                <button :class="{active: levels.warn}" :aria-pressed="String(levels.warn)" class="level-warn" @click="toggleLevel('warn')">Warn</button>
-                <button :class="{active: levels.info}" :aria-pressed="String(levels.info)" class="level-info" @click="toggleLevel('info')">Info</button>
-                <button :class="{active: levels.debug}" :aria-pressed="String(levels.debug)" class="level-debug" @click="toggleLevel('debug')">Debug</button>
-              </div>
+            <div v-if="levelsMenuOpen" class="log-levels-menu" role="group" aria-label="Log levels">
+              <button
+                v-for="l in levelOptions"
+                :key="l.key"
+                type="button"
+                :class="['level-' + l.key, { active: levels[l.key] }]"
+                :aria-pressed="String(levels[l.key])"
+                :title="(levels[l.key] ? 'Hide ' : 'Show ') + l.label.toLowerCase() + ' lines'"
+                @click="toggleLevel(l.key)"
+              ><span class="level-dot" aria-hidden="true"></span>{{ l.label }}<span class="level-check" aria-hidden="true">✓</span></button>
             </div>
           </div>
           <div class="log-filter-group">
@@ -787,14 +819,6 @@ export default {
             <option value="all">All</option>
           </select>
           <button class="small-btn log-download-btn" @click="downloadLogs" title="Download the currently selected tail as a text file"><span class="btn-icon">⬇</span> <span class="btn-label">Download</span></button>
-          <button
-            class="small-btn log-pause-btn"
-            :class="{ active: paused }" :aria-pressed="String(paused)"
-            @click="togglePause"
-            :title="paused ? 'Paused - new lines are held until you resume (space)' : 'Pause the log - new lines are held rather than dropped (space)'"
-          >
-            <span class="btn-icon">{{ paused ? '▶' : '⏸' }}</span> <span class="btn-label">{{ paused ? 'Resume' : 'Pause' }}</span>
-          </button>
           <button
             class="small-btn"
             :class="{ active: showTimestamps }" :aria-pressed="String(showTimestamps)"

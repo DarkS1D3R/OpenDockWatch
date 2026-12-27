@@ -31,6 +31,7 @@ Rules for changing `server/**`. Each rule below is a must-keep, and most are tes
 ## Security
 
 - Every non-GET route needs `requireAdmin` (a structural test walks the router). A privileged **GET** (audit, `top`) needs its own viewer-403 test, because the walk can't see it. Exemptions go in `ADMIN_EXEMPT` with a reason.
+- Every cookie-authenticated non-GET route sits behind `refuseCrossSite` (`/login`, `/logout`, the whole `api` router); `sameSite` alone does not stop another port of the same host ([why](../docs/architecture/server.md#cross-site-requests)).
 - A viewer gets masked data: env values through `maskEnvValues`, the healthcheck command through `maskInspectForViewer`.
 - URL input goes through the `routes/middleware.js` guards (`intParam`, `tailParam`, `requireContainerId`, `requireContainerAction`) before it reaches sqlite or argv. An id starting with `-` would be read as a docker flag.
 - Store the resolved host on `req.odwHost`, never `req.host`. Express's `req.host` is getter-only, so writing to it silently does nothing and the call falls back to the local socket.
@@ -58,9 +59,9 @@ Rules for changing `server/**`. Each rule below is a must-keep, and most are tes
 - Keep docker-output parsing pure and separate from the shell-out, and export it for `test/*.test.js`.
 - Call docker through the module object (`docker.parseTop(...)`, `hostDriver.listContainers(...)`), not a destructured binding, so tests can stub it.
 - Anything that takes a `host` and reaches its daemon goes through `hostDriver`, never `docker.X` directly (enforced by `test/hostDriver.test.js`; [why](../docs/architecture/server.md#host-driver)).
-- A host edit is `removeHost` + `addHost`, never an in-place update.
+- A host edit is `removeHost` + `addHost`, never an in-place update. A poll re-checks its `stopped` flag after every `await` before it writes or alerts.
 - Container actions, single or compose-group, go through `performContainerAction`. Its `audit_log` row is what stops the app's own stops from looking like crashes. A compose script writes the same pending row per container before it starts ([why](../docs/architecture/server.md#compose-scripts)).
-- An action on an agent host is never retried, and a timeout reports "result unknown", never success or failure. A compose-group action on an agent host is forwarded whole, with a pending audit row per container written first ([why](../docs/architecture/server.md#actions-through-an-agent)).
+- An action on an agent host is never retried, and a timeout, a reset or a gateway error reports "result unknown", never success or failure. A compose-group action on an agent host is forwarded whole, with a pending audit row per container written first ([why](../docs/architecture/server.md#actions-through-an-agent)).
 - A compose script gets a built env (`scriptEnv`), never `process.env`: the server's env holds the session secret and password hashes.
 - An alert setting resolves `.env` default < DB value. The DB value wins even when it's empty or 0.
 - Constants the client mirrors (`ALERT_RULES`, `VALID_VIEWS` in `views.js`, the history ranges) are checked by `test/sharedConstants.test.js`. Change both sides together.

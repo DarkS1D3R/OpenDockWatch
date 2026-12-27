@@ -272,7 +272,7 @@ so the host-total overlay on the CPU/RAM tiles still works:
   docker run -d --name odw-demo -p 3100:3000 \\
     -v ${DIND_NAME}-sock:/var/run \\
     -v "\$PWD/data":/app/data -v "\$PWD/config":/app/config \\
-    --env-file .env opendockwatch:local
+    -v "\$PWD/.env":/app/.env:ro opendockwatch:local
 
 Metrics history is written every 5s, so leave it running a while before taking screenshots that
 show the host card's 30-minute chart.

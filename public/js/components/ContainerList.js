@@ -11,6 +11,7 @@ import {
 } from '../lib/containerSort.js';
 import { rowActions, groupActions, actionLabel, shortStatus, memoryCell, portsCell } from '../lib/containerRow.js';
 import { containerProblem, problemSummary } from '../lib/containerProblem.js';
+import { dismissalFor, isDismissed, withDismissed, reconcileDismissals, loadDismissals, saveDismissals } from '../lib/problemDismissals.js';
 import { SPARK_IDLE_CPU_PERCENT } from '../constants.js';
 import MiniSpark from './MiniSpark.js';
 
@@ -34,6 +35,8 @@ export default {
     canLogs: { type: Boolean, default: true },
     // Docker's view of host memory, to tell a real memory limit from "no limit" in docker stats.
     hostMemTotalBytes: { type: Number, default: null },
+    // Keys the per-browser "mark as seen" dismissals (lib/problemDismissals.js).
+    hostId: { type: String, default: null },
   },
   emits: ['select', 'action', 'group-action', 'open-logs', 'open-metrics'],
   data() {
@@ -44,6 +47,8 @@ export default {
       // { key, dir }; key 'none' is docker's own order. Applied within each group, and remembered
       // per browser. Only 'problems' also reorders the groups. See lib/containerSort.js.
       sort: loadSort(),
+      // { hostId: { containerId: dismissal } }, kept in localStorage.
+      dismissals: loadDismissals(),
     };
   },
   computed: {
@@ -56,8 +61,8 @@ export default {
             .map(([name, items]) => [name, items.filter((c) => c.name.toLowerCase().includes(q))])
             .filter(([, items]) => items.length)
         : this.groupedContainers;
-      const sorted = groups.map(([name, items]) => [name, sortContainers(items, this.sort, this.stats, this.problemById)]);
-      return sortGroups(sorted, this.sort, this.problemById);
+      const sorted = groups.map(([name, items]) => [name, sortContainers(items, this.sort, this.stats, this.activeProblemById)]);
+      return sortGroups(sorted, this.sort, this.activeProblemById);
     },
     // id -> problem, and group name -> summary, built once per render rather than per row.
     problemById() {
@@ -65,9 +70,35 @@ export default {
       for (const [, items] of this.groupedContainers) for (const c of items) map[c.id] = containerProblem(c);
       return map;
     },
+    hostDismissals() {
+      return (this.hostId && Object.hasOwn(this.dismissals, this.hostId) && this.dismissals[this.hostId]) || {};
+    },
+    // problemById minus the problems marked as seen: what tints rows, counts in groups and sorts first.
+    activeProblemById() {
+      const map = {};
+      const host = this.hostDismissals;
+      for (const [, items] of this.groupedContainers) {
+        for (const c of items) {
+          const p = this.problemById[c.id];
+          map[c.id] = p && !(Object.hasOwn(host, c.id) && isDismissed(host[c.id], c, p)) ? p : null;
+        }
+      }
+      return map;
+    },
+    dismissedCount() {
+      let n = 0;
+      for (const id of Object.keys(this.problemById)) if (this.problemById[id] && !this.activeProblemById[id]) n++;
+      return n;
+    },
+    // Problems on screen (after the name filter), for "Mark all seen".
+    visibleProblemContainers() {
+      const list = [];
+      for (const [, items] of this.filteredGroups) for (const c of items) if (this.activeProblemById[c.id]) list.push(c);
+      return list;
+    },
     groupProblems() {
       const map = {};
-      for (const [name, items] of this.filteredGroups) map[name] = problemSummary(items.map((c) => this.problemById[c.id]));
+      for (const [name, items] of this.filteredGroups) map[name] = problemSummary(items.map((c) => this.activeProblemById[c.id]));
       return map;
     },
     sortOptions() {
@@ -77,7 +108,32 @@ export default {
       return !FIXED_DIR_KEYS.includes(this.sort.key);
     },
   },
+  watch: {
+    // A dismissal lapses once its problem clears or changes, so the next one on that container shows.
+    problemById: {
+      handler() {
+        if (!this.hostId || !Object.hasOwn(this.dismissals, this.hostId)) return;
+        const host = this.dismissals[this.hostId];
+        const containers = this.groupedContainers.flatMap(([, items]) => items);
+        const next = reconcileDismissals(host, containers, this.problemById);
+        if (next !== host) this.setHostDismissals(next);
+      },
+      immediate: true,
+    },
+  },
   methods: {
+    setHostDismissals(host) {
+      this.dismissals = { ...this.dismissals, [this.hostId]: host };
+      saveDismissals(this.dismissals);
+    },
+    dismissProblems(containers) {
+      if (!this.hostId || !containers.length) return;
+      const entries = containers.map((c) => [c.id, dismissalFor(c, this.problemById[c.id])]);
+      this.setHostDismissals(withDismissed(this.hostDismissals, entries));
+    },
+    restoreDismissed() {
+      if (this.hostId) this.setHostDismissals({});
+    },
     setSort(sort) {
       this.sort = sort;
       saveSort(sort);
@@ -183,6 +239,19 @@ export default {
             {{ sort.dir === 'asc' ? '▲' : '▼' }}
           </button>
         </div>
+        <div v-if="hostId && (visibleProblemContainers.length || dismissedCount)" class="container-list-problem-actions">
+          <button
+            v-if="visibleProblemContainers.length"
+            class="small-btn"
+            @click="dismissProblems(visibleProblemContainers)"
+            title="Hide these problem markers until each problem clears or changes (this browser only)"
+          >
+            Mark all seen ({{ visibleProblemContainers.length }})
+          </button>
+          <button v-if="dismissedCount" class="small-btn" @click="restoreDismissed" title="Show the problems you marked as seen again">
+            Show {{ dismissedCount }} seen
+          </button>
+        </div>
       </div>
       <p v-if="search.trim() && !filteredGroups.length" class="muted">No containers match "{{ search.trim() }}".</p>
       <div v-for="[groupName, items] in filteredGroups" :key="groupName" class="group-block">
@@ -213,9 +282,9 @@ export default {
               v-for="c in items"
               :key="c.id"
               class="row-clickable"
-              :class="[{'row-selected': c.id === selectedContainerId}, problemById[c.id] ? 'row-problem-' + problemById[c.id].level : '']"
+              :class="[{'row-selected': c.id === selectedContainerId}, activeProblemById[c.id] ? 'row-problem-' + activeProblemById[c.id].level : '']"
               tabindex="0"
-              :aria-label="c.name + ', ' + c.status + (problemById[c.id] ? ', problem: ' + problemById[c.id].reason : '') + ' - press Enter for details'"
+              :aria-label="c.name + ', ' + c.status + (activeProblemById[c.id] ? ', problem: ' + activeProblemById[c.id].reason : problemById[c.id] ? ', problem marked as seen' : '') + ' - press Enter for details'"
               @click="$emit('select', c.id)"
               @keydown.enter.self="$emit('select', c.id)"
               @keydown.space.self.prevent="$emit('select', c.id)"
@@ -224,8 +293,15 @@ export default {
               <td class="muted"><span v-if="c.imageUpdate && c.imageUpdate.status === 'outdated'" class="image-update-badge" role="img" aria-label="Newer image available" title="Newer image available">⬆</span>{{ c.image }}</td>
               <td>
                 <div class="status-cell">
-                  <span class="status-text" :class="problemById[c.id] ? 'problem-' + problemById[c.id].level : stateClass(c)" :title="c.status">{{ shortStatus(c.status) }}</span>
-                  <span v-if="problemById[c.id]" class="problem-chip" :class="'problem-' + problemById[c.id].level">{{ problemById[c.id].reason }}</span>
+                  <span class="status-text" :class="activeProblemById[c.id] ? 'problem-' + activeProblemById[c.id].level : stateClass(c)" :title="problemById[c.id] && !activeProblemById[c.id] ? c.status + ' (problem marked as seen)' : c.status">{{ shortStatus(c.status) }}</span>
+                  <span v-if="activeProblemById[c.id]" class="problem-chip" :class="'problem-' + activeProblemById[c.id].level">{{ activeProblemById[c.id].reason }}<button
+                      v-if="hostId"
+                      type="button"
+                      class="problem-dismiss"
+                      :aria-label="'Mark problem as seen: ' + activeProblemById[c.id].reason"
+                      title="Mark as seen - it comes back if the problem changes or returns"
+                      @click.stop="dismissProblems([c])"
+                    >✕</button></span>
                   <span
                     v-if="c.health"
                     class="health-dot"
@@ -234,7 +310,7 @@ export default {
                     role="img"
                     :aria-label="healthTitle(c.health)"
                   ></span>
-                  <span v-if="c.restartCount1h && !(problemById[c.id] && problemById[c.id].kind === 'restarts')" class="restart-badge" title="Restarts in the last hour">⟳ {{ c.restartCount1h }}</span>
+                  <span v-if="c.restartCount1h && !(activeProblemById[c.id] && activeProblemById[c.id].kind === 'restarts')" class="restart-badge" title="Restarts in the last hour">⟳ {{ c.restartCount1h }}</span>
                 </div>
               </td>
               <td class="muted">

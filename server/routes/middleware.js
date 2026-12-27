@@ -65,6 +65,32 @@ function requireHostQuery(req, res, next) {
   next();
 }
 
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+// Browsers send Sec-Fetch-Site only over https or to localhost, so plain-http installs rely on Origin.
+// Neither header means not a browser (curl), which carries nobody's cookie by accident.
+function isCrossSite(req) {
+  const site = req.get('sec-fetch-site');
+  if (site) return site !== 'same-origin' && site !== 'none';
+  const origin = req.get('origin');
+  if (!origin) return false;
+  try {
+    const from = new URL(origin);
+    // Parsed with the same scheme so a default port written on one side only still matches.
+    return from.host !== new URL(`${from.protocol}//${req.host}`).host;
+  } catch {
+    return true; // "null" or malformed
+  }
+}
+
+// CSRF guard for every cookie-authenticated route: sameSite 'lax' still sends the cookie from another
+// port of this host. See docs/architecture/server.md#cross-site-requests.
+function refuseCrossSite(req, res, next) {
+  if (SAFE_METHODS.has(req.method) || !isCrossSite(req)) return next();
+  logger.warn('request.cross_site_refused', { method: req.method, path: loggableUrl(req), origin: req.get('origin') || null, ip: req.ip });
+  res.status(403).json({ error: 'cross-site request refused; behind a reverse proxy, make it pass the original Host header' });
+}
+
 // A browser allows ~6 connections per origin over HTTP/1.1, some held open indefinitely by
 // design (SSE streams) - a request that never answers holds a slot until the tab can't issue
 // any request at all. So: answer, always, even 504. SSE routes are exempt by path suffix.
@@ -137,6 +163,7 @@ module.exports = {
   requireContainerAction,
   requireHost,
   requireHostQuery,
+  refuseCrossSite,
   armResponseTimeout,
   requestTimeout,
   loggableUrl,

@@ -803,6 +803,75 @@ button {
   padding: 6px 10px;
   font-size: 14px;
 }
+/* Themed dropdowns. Browsers without base-select keep their native popup.
+   See docs/architecture/frontend.md "Dropdowns". */
+@supports (appearance: base-select) {
+  select,
+  ::picker(select) {
+    appearance: base-select;
+  }
+  select {
+    align-items: center;
+    gap: 8px;
+    min-height: 32px;
+    line-height: 1.25;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background 0.15s ease,
+      border-color 0.15s ease;
+  }
+  select:hover:not(:disabled),
+  select:open {
+    border-color: var(--accent);
+    background: var(--raised);
+  }
+  select:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+  select::picker-icon {
+    content: '';
+    flex: none;
+    width: 6px;
+    height: 6px;
+    margin: -3px 2px 0 auto;
+    border: solid var(--muted);
+    border-width: 0 1.5px 1.5px 0;
+    rotate: 45deg;
+  }
+  ::picker(select) {
+    margin: 4px 0;
+    padding: 4px;
+    max-height: 320px;
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: 0 8px 24px rgba(var(--shadow-rgb), 0.35);
+  }
+  option {
+    gap: 8px;
+    min-height: 0;
+    padding: 6px 10px 6px 8px;
+    border-radius: 6px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  option:hover:not(:disabled),
+  option:focus-visible {
+    background: rgba(var(--tint-rgb), 0.08);
+    outline: none;
+  }
+  option:checked {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  option:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+}
 button {
   cursor: pointer;
   transition:
@@ -1101,6 +1170,26 @@ table.containers td:nth-child(7) {
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
+}
+.problem-dismiss,
+.problem-dismiss:hover:not(:disabled):not(.active) {
+  margin-left: 5px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0.65;
+}
+.problem-dismiss:hover,
+.problem-dismiss:focus-visible {
+  opacity: 1;
+}
+.container-list-problem-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 .problem-chip.problem-critical {
   color: var(--unhealthy);
@@ -1784,20 +1873,28 @@ table.containers td:nth-child(7) {
    where "paused" would, so a pane that is streaming says so rather than saying nothing. */
 .log-status-badge {
   flex: none;
-  padding: 2px 8px;
+  padding: 4px 10px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   font-size: 11px;
   white-space: nowrap;
 }
+/* The badge is also the pause toggle, so its hover deepens the state's own tint. */
+.log-status-badge,
+.log-status-badge:hover:not(:disabled):not(.active) {
+  border-color: currentColor;
+  background: color-mix(in srgb, currentColor var(--badge-tint, 10%), transparent);
+}
+.log-status-badge:hover {
+  --badge-tint: 24%;
+}
 .log-status-active {
-  border-color: var(--ok);
   color: var(--ok);
 }
-/* Manually paused (space bar / the button) - accented, so it reads as something the user did. */
+/* Manually paused (space bar / a click) - accented, so it reads as something the user did. */
 .log-status-paused {
-  border-color: var(--accent);
   color: var(--accent);
+  --badge-tint: 18%;
 }
 /* Suspended by the tab going to the background: muted, because nobody chose it and it undoes
    itself on return. See logStream.js's HIDDEN_SUSPEND_GRACE_MS. */
@@ -1999,17 +2096,9 @@ table.containers td:nth-child(7) {
    that size. Bumped on their own rather than the whole button, so the label text next to it (when
    shown) isn't oversized too - and it's the one glyph left once compact mode drops the label. The
    button itself now centers via flex (above), so no vertical-align nudge is needed here. */
-.log-download-btn .btn-icon,
-.log-pause-btn .btn-icon {
+.log-download-btn .btn-icon {
   font-size: 15px;
   line-height: 1;
-}
-/* ⏸ (Media Control Symbols) sits lower in its own em-box than an arrow glyph does - flex only
-   centers the box, not the ink inside it, so this glyph still reads low next to ⬇ even once
-   centered. Nudged up on its own; ▶ (resume) shares the class but doesn't need it, the shift is
-   small enough not to look wrong on that glyph either. */
-.log-pause-btn .btn-icon {
-  transform: translateY(-2px);
 }
 .regex-toggle-btn {
   font-family: monospace;
@@ -2068,41 +2157,57 @@ table.containers td:nth-child(7) {
   border-top: 1px solid var(--border);
 }
 
+/* Level filters: one segmented control, the same shape as .view-toggle. Each level is a dot in its own
+   colour, filled and tinted while shown, hollow and muted while hidden. */
+.level-error {
+  --level: var(--danger);
+}
+.level-warn {
+  --level: var(--warn);
+}
+.level-info {
+  --level: var(--accent);
+}
+.level-debug {
+  --level: var(--muted);
+}
+.level-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid var(--level);
+  border-radius: 50%;
+}
+.active > .level-dot,
+.level-dot.on {
+  background: var(--level);
+}
 .log-level-toggle {
   display: flex;
-  gap: 0;
+  gap: 2px;
+  height: 32px;
+  padding: 2px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
 }
 .log-level-toggle button {
-  border-radius: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
   font-size: 12px;
-  padding: 6px 8px;
+  padding: 0 7px;
 }
-.log-level-toggle button:first-child {
-  border-radius: 6px 0 0 6px;
+.log-panel-controls .log-level-toggle button:not(.filter-clear-btn) {
+  height: 26px;
 }
-.log-level-toggle button:last-child {
-  border-radius: 0 6px 6px 0;
-  border-left: none;
+.log-level-toggle button.active {
+  background: color-mix(in srgb, var(--level) 16%, transparent);
+  color: var(--text);
 }
-.log-level-toggle button.level-error.active {
-  background: var(--danger);
-  border-color: var(--danger);
-  color: #fff;
-}
-.log-level-toggle button.level-warn.active {
-  background: var(--warn);
-  border-color: var(--warn);
-  color: var(--on-warn);
-}
-.log-level-toggle button.level-info.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
-}
-.log-level-toggle button.level-debug.active {
-  background: var(--muted);
-  border-color: var(--muted);
-  color: var(--on-muted);
+.log-level-toggle button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--level) 28%, transparent);
 }
 
 /* The narrow-pane fallback for .log-level-toggle above - hidden until the @container rule near
@@ -2146,34 +2251,60 @@ table.containers td:nth-child(7) {
   gap: 2px;
   flex: 1;
 }
+/* Matches the themed <select> popup: same radius, padding and row shape. */
 .log-levels-menu {
   position: absolute;
   top: calc(100% + 4px);
-  right: 0;
+  left: 0;
   z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 130px;
+  padding: 4px;
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 6px;
-  box-shadow: 0 4px 12px rgba(var(--shadow-rgb), 0.4);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(var(--shadow-rgb), 0.35);
   white-space: nowrap;
 }
-/* Same colored buttons as .log-level-toggle-full (same color rules, keyed off the shared
-   level-error/warn/info/debug classes) - just stacked into a column instead of joined into a
-   horizontal pill row, since a dropdown reads better as a short list than as another wide row. */
-.log-level-toggle-stacked {
-  flex-direction: column;
-  gap: 4px;
-  width: 100px;
-}
-.log-level-toggle-stacked button {
+.log-panel-controls .log-levels-menu button:not(.filter-clear-btn) {
+  justify-content: flex-start;
+  gap: 8px;
+  height: 30px;
+  padding: 0 8px;
+  border: none;
   border-radius: 6px;
-  text-align: left;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
 }
-.log-level-toggle-stacked button:first-child,
-.log-level-toggle-stacked button:last-child {
-  border-radius: 6px;
-  border-left: 1px solid var(--border);
+.log-panel-controls .log-levels-menu button.active:not(.filter-clear-btn) {
+  color: var(--text);
+}
+.log-panel-controls .log-levels-menu button:hover:not(.filter-clear-btn) {
+  background: rgba(var(--tint-rgb), 0.08);
+}
+.level-check {
+  margin-left: auto;
+  color: var(--accent);
+  visibility: hidden;
+}
+.active > .level-check {
+  visibility: visible;
+}
+.level-dots {
+  display: inline-flex;
+  gap: 3px;
+}
+.level-dots .level-dot {
+  width: 6px;
+  height: 6px;
+  border-width: 1px;
+}
+.log-levels-btn[aria-expanded='true'] {
+  border-color: var(--accent);
+  background: var(--raised);
 }
 
 /* Below this width a pane's header doesn't have comfortable room for four level buttons plus a
@@ -2201,18 +2332,18 @@ table.containers td:nth-child(7) {
   }
   /* The status badge now shares this row, so dropping the labels alone left the strip ~30px short
      of fitting at the two-panes-on-1080p width. The search box is the one control with slack to
-     give - 150px still shows a typed term and its placeholder, where the ≤760px tier below has to
+     give - 150px still shows a typed term and its placeholder, where the ≤785px tier below has to
      collapse it to an icon outright. */
   .log-panel-controls input {
     width: 150px;
   }
 }
 
-/* Second tier. Was 760px, raised to 900 for the same reason the tier above exists: four panes in
+/* Second tier. Was 760px, raised to 925 for the same reason the tier above exists: four panes in
    the 2x2 grid land at roughly 800px each on a 1080p screen, where the four level buttons (~180px)
    are the next thing that has to give for the strip to stay on one row. The dropdown keeps every
    level reachable in one click. */
-@container log-panel (max-width: 900px) {
+@container log-panel (max-width: 925px) {
   .log-level-toggle-full {
     display: none;
   }
@@ -2222,10 +2353,10 @@ table.containers td:nth-child(7) {
 }
 
 /* Last tier, and the only one that costs real legibility: the search box gives up showing its own
-   term and becomes an icon that expands back on focus. Kept at the original 760px rather than
-   folded into the tier above - between 760 and 900 the level dropdown alone buys back enough, and
+   term and becomes an icon that expands back on focus. Kept at 785px rather than
+   folded into the tier above - between 785 and 925 the level dropdown alone buys back enough, and
    being able to see what you filtered on is worth more than the 120px it costs. */
-@container log-panel (max-width: 760px) {
+@container log-panel (max-width: 785px) {
   .log-filter-input-wrap input {
     width: 26px;
     padding-right: 4px;
@@ -2243,16 +2374,25 @@ table.containers td:nth-child(7) {
 /* Go to added ~36px, which took two panes side by side on a 1600px screen (~596px each) from
    one control row to two. Halving the gaps buys back ~40px - measured: the strip needed 580px
    before the button and 616px after it. */
-@container log-panel (max-width: 620px) {
+@container log-panel (max-width: 660px) {
   .log-panel-controls {
     gap: 4px;
+  }
+  /* The dots carry it; this is what lets a paused badge with a held count fit too. */
+  .log-levels-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 }
 
 /* The standalone viewer reaches each tier earlier: on top of the shared controls it carries
    Matches/Fullscreen/Wrap/Close, and since Go to it needs 1224px at full size, 961px with labels
    hidden and 841px with the level dropdown (2px sweep). See docs/architecture/frontend.md. */
-@container log-panel (max-width: 1230px) {
+@container log-panel (max-width: 1250px) {
   .log-panel:not(.embedded) .btn-label {
     position: absolute;
     width: 1px;
@@ -2265,7 +2405,7 @@ table.containers td:nth-child(7) {
     width: 150px;
   }
 }
-@container log-panel (max-width: 965px) {
+@container log-panel (max-width: 1025px) {
   .log-panel:not(.embedded) .log-level-toggle-full {
     display: none;
   }
@@ -2273,7 +2413,7 @@ table.containers td:nth-child(7) {
     display: block;
   }
 }
-@container log-panel (max-width: 845px) {
+@container log-panel (max-width: 885px) {
   .log-panel:not(.embedded) .log-filter-input-wrap input {
     width: 26px;
     padding-right: 4px;
@@ -2562,14 +2702,6 @@ table.containers td:nth-child(7) {
   border-radius: 8px;
   padding: 10px;
   overflow-y: auto;
-}
-.logs-tab-viewmode {
-  display: flex;
-  gap: 6px;
-  margin-bottom: 8px;
-}
-.logs-tab-viewmode .small-btn {
-  flex: 1;
 }
 .logs-tab-search-wrap {
   width: 100%;
@@ -3068,16 +3200,17 @@ table.uptime-table {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 8px;
+  overflow: clip;
 }
 table.uptime-table th,
 table.uptime-table td {
   text-align: left;
-  padding: 8px 12px;
+  padding: 10px 12px;
   border-bottom: 1px solid var(--border);
   font-size: 14px;
 }
 /* Pinned under the sticky .topbar (91px, the same offset .detail-panel uses) so the column names
-   stay visible down a long report. No overflow:hidden on the table - it would clip the sticky - and
+   stay visible down a long report. The table's overflow is clip, not hidden, which would unstick it - and
    a collapsed border stays behind when the cell sticks, hence the inset shadow. */
 table.uptime-table th {
   color: var(--muted);
@@ -3095,16 +3228,28 @@ table.uptime-table tr:last-child td {
   opacity: 0.7;
 }
 
-/* The Hosts tab (HostsOverview.js). Same auto-layout table as the Uptime report, for the same reason:
-   table.containers' nth-child widths are List view's. A down or warning row gets a left accent, the
-   same inset shadow the Activity rows use, so a problem host stands out before its row is read. */
+/* The Hosts tab (HostsOverview.js). Looks like the List view's table and shares its row-problem-*
+   classes, but keeps its own rules: table.containers' nth-child widths are List view's. */
+.hosts-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  padding: 8px 4px;
+}
+.hosts-header h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
 .hosts-summary {
-  margin: 0 0 14px;
-  font-size: 14px;
+  font-size: 13px;
+  color: var(--muted);
 }
 .hosts-summary-problem {
   color: var(--warn);
 }
+/* overflow: clip rounds the corners without becoming a scroll container, which would unstick the th. */
 table.hosts-table {
   width: 100%;
   table-layout: auto;
@@ -3112,15 +3257,20 @@ table.hosts-table {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 8px;
+  overflow: clip;
 }
 table.hosts-table th,
 table.hosts-table td {
   text-align: left;
-  padding: 8px 12px;
+  padding: 10px 12px;
   border-bottom: 1px solid var(--border);
   font-size: 14px;
-  vertical-align: top;
+  white-space: nowrap;
 }
+table.hosts-table th:nth-child(4),
+table.hosts-table th:nth-child(5) {
+  width: 25%;
+} /* CPU, Memory: the charts take the slack, as in the List view */
 /* Pinned under the topbar the same way as table.uptime-table th - see the comment there. */
 table.hosts-table th {
   color: var(--muted);
@@ -3134,14 +3284,15 @@ table.hosts-table th {
 table.hosts-table tr:last-child td {
   border-bottom: none;
 }
-.host-row-down td:first-child {
-  box-shadow: inset 3px 0 0 var(--danger);
-}
-.host-row-warning td:first-child {
-  box-shadow: inset 3px 0 0 var(--warn);
-}
-.host-row-down td:not(:first-child):not(:nth-child(2)) {
-  opacity: 0.6;
+/* Six columns of nowrap text stop fitting here (measured), so cells go back to wrapping. */
+@media (max-width: 1200px) {
+  table.hosts-table td {
+    white-space: normal;
+  }
+  .hosts-table .status-cell,
+  .hosts-table .cell-metric-row {
+    flex-wrap: wrap;
+  }
 }
 .hosts-table .small {
   font-size: 12px;
@@ -3151,13 +3302,18 @@ table.hosts-table tr:last-child td {
 }
 /* The Hosts-tab sparkline: the same chart as the List view, minus the button that opens a modal. */
 .cell-metric-row > .host-spark {
-  flex: 0 1 120px;
+  flex: 1 1 0;
   min-width: 60px;
+}
+.host-kind.host-current {
+  color: var(--accent);
+  border-color: var(--accent);
 }
 .host-type-switch {
   margin-bottom: 12px;
 }
 .host-kind {
+  white-space: nowrap;
   margin-left: 6px;
   font-size: 11px;
   border: 1px solid var(--border);
@@ -3172,20 +3328,6 @@ table.hosts-table tr:last-child td {
 .host-insecure-note {
   color: var(--warn);
   margin: 0 0 8px;
-}
-.host-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.host-problem {
-  color: var(--warn);
-}
-.host-row-down .host-status {
-  color: var(--danger);
-}
-.host-row-warning .host-status {
-  color: var(--warn);
 }
 .host-alerts-btn {
   background: var(--danger);
