@@ -3176,16 +3176,28 @@ table.uptime-table tr:last-child td {
   opacity: 0.7;
 }
 
-/* The Hosts tab (HostsOverview.js). Same auto-layout table as the Uptime report, for the same reason:
-   table.containers' nth-child widths are List view's. A down or warning row gets a left accent, the
-   same inset shadow the Activity rows use, so a problem host stands out before its row is read. */
+/* The Hosts tab (HostsOverview.js). Looks like the List view's table and shares its row-problem-*
+   classes, but keeps its own rules: table.containers' nth-child widths are List view's. */
+.hosts-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  padding: 8px 4px;
+}
+.hosts-header h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
 .hosts-summary {
-  margin: 0 0 14px;
-  font-size: 14px;
+  font-size: 13px;
+  color: var(--muted);
 }
 .hosts-summary-problem {
   color: var(--warn);
 }
+/* overflow: clip rounds the corners without becoming a scroll container, which would unstick the th. */
 table.hosts-table {
   width: 100%;
   table-layout: auto;
@@ -3193,15 +3205,20 @@ table.hosts-table {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 8px;
+  overflow: clip;
 }
 table.hosts-table th,
 table.hosts-table td {
   text-align: left;
-  padding: 8px 12px;
+  padding: 10px 12px;
   border-bottom: 1px solid var(--border);
   font-size: 14px;
-  vertical-align: top;
+  white-space: nowrap;
 }
+table.hosts-table th:nth-child(4),
+table.hosts-table th:nth-child(5) {
+  width: 25%;
+} /* CPU, Memory: the charts take the slack, as in the List view */
 /* Pinned under the topbar the same way as table.uptime-table th - see the comment there. */
 table.hosts-table th {
   color: var(--muted);
@@ -3215,14 +3232,15 @@ table.hosts-table th {
 table.hosts-table tr:last-child td {
   border-bottom: none;
 }
-.host-row-down td:first-child {
-  box-shadow: inset 3px 0 0 var(--danger);
-}
-.host-row-warning td:first-child {
-  box-shadow: inset 3px 0 0 var(--warn);
-}
-.host-row-down td:not(:first-child):not(:nth-child(2)) {
-  opacity: 0.6;
+/* Six columns of nowrap text stop fitting here (measured), so cells go back to wrapping. */
+@media (max-width: 1200px) {
+  table.hosts-table td {
+    white-space: normal;
+  }
+  .hosts-table .status-cell,
+  .hosts-table .cell-metric-row {
+    flex-wrap: wrap;
+  }
 }
 .hosts-table .small {
   font-size: 12px;
@@ -3232,13 +3250,18 @@ table.hosts-table tr:last-child td {
 }
 /* The Hosts-tab sparkline: the same chart as the List view, minus the button that opens a modal. */
 .cell-metric-row > .host-spark {
-  flex: 0 1 120px;
+  flex: 1 1 0;
   min-width: 60px;
+}
+.host-kind.host-current {
+  color: var(--accent);
+  border-color: var(--accent);
 }
 .host-type-switch {
   margin-bottom: 12px;
 }
 .host-kind {
+  white-space: nowrap;
   margin-left: 6px;
   font-size: 11px;
   border: 1px solid var(--border);
@@ -3253,20 +3276,6 @@ table.hosts-table tr:last-child td {
 .host-insecure-note {
   color: var(--warn);
   margin: 0 0 8px;
-}
-.host-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.host-problem {
-  color: var(--warn);
-}
-.host-row-down .host-status {
-  color: var(--danger);
-}
-.host-row-warning .host-status {
-  color: var(--warn);
 }
 .host-alerts-btn {
   background: var(--danger);

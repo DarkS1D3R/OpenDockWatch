@@ -1,6 +1,5 @@
 import { POLL_MS, MAX_POLL_BACKOFF_MS, HIDDEN_POLL_MS, SPARK_IDLE_CPU_PERCENT } from '../constants.js';
 import { apiGetOverview } from '../api.js';
-import { stateEmoji } from '../format.js';
 import MiniSpark from './MiniSpark.js';
 import {
   STATUS_LABELS,
@@ -68,11 +67,13 @@ export default {
     downFor(row) {
       return downForLabel(row, this.now);
     },
-    // The same icons as a container's state, so the Hosts tab and the List view speak one colour language.
-    statusIcon(row) {
-      if (row.status === 'down') return stateEmoji('exited', null);
-      if (row.status === 'pending') return stateEmoji('created', null);
-      return stateEmoji('running', row.status === 'warning' ? 'unhealthy' : null);
+    // The List view's own problem classes, so a problem host and a problem container look the same.
+    problemClass(row, prefix) {
+      if (row.status === 'down') return prefix + 'critical';
+      return row.status === 'warning' ? prefix + 'warning' : '';
+    },
+    statusClass(row) {
+      return this.problemClass(row, 'problem-') || (row.status === 'ok' ? 'state-running' : 'state-stopped');
     },
     async tick() {
       if (this.stopped) return;
@@ -109,13 +110,13 @@ export default {
   },
   template: `
     <div class="hosts-overview">
-      <div class="log-section-header">
-        <h3>Hosts</h3>
+      <div class="hosts-header">
+        <h3>Hosts <span v-if="rows" class="muted">({{ rows.length }})</span></h3>
+        <span v-if="rows" class="hosts-summary" :class="{ 'hosts-summary-problem': anyProblem }" role="status">{{ summary }}</span>
       </div>
       <p v-if="error" class="error" role="alert">Could not load the overview: {{ error }}</p>
       <p v-if="!rows && !error" class="muted">Loading…</p>
       <template v-if="rows">
-        <p class="hosts-summary" :class="{ 'hosts-summary-problem': anyProblem }" role="status">{{ summary }}</p>
         <table v-if="sortedRows.length" class="hosts-table">
           <thead>
             <tr>
@@ -132,7 +133,7 @@ export default {
               v-for="row in sortedRows"
               :key="row.id"
               class="row-clickable"
-              :class="['host-row-' + row.status, { 'row-selected': row.id === selectedHostId }]"
+              :class="problemClass(row, 'row-problem-')"
               tabindex="0"
               :aria-label="rowLabel(row)"
               @click="open(row)"
@@ -144,36 +145,37 @@ export default {
                 <span v-if="row.type === 'agent'" class="host-kind muted" :title="agentTitle(row)">API</span>
                 <span v-if="row.insecure" class="host-kind host-insecure" :title="insecureTitle">Plain HTTP</span>
                 <span v-if="row.engine === 'podman'" class="host-kind muted" title="A Podman engine, through its Docker-compatible API">Podman</span>
-                <span v-if="row.id === selectedHostId" class="visually-hidden"> (selected)</span>
+                <span v-if="row.id === selectedHostId" class="host-kind host-current" title="The host the other tabs are showing">Selected</span>
               </td>
               <td>
-                <span class="host-status">
-                  <span class="host-status-icon" aria-hidden="true" v-html="statusIcon(row)"></span>
-                  <span>{{ statusLabel(row) }}</span>
-                </span>
-                <div v-if="downFor(row)" class="muted small">{{ downFor(row) }}</div>
+                <div class="status-cell">
+                  <span class="status-text" :class="statusClass(row)">{{ statusLabel(row) }}</span>
+                  <span v-if="downFor(row)" class="muted small">{{ downFor(row) }}</span>
+                </div>
               </td>
               <td>
-                {{ containersLabel(row) }}
-                <div v-for="p in containerProblems(row)" :key="p" class="host-problem small">{{ p }}</div>
-                <div v-if="row.imageUpdates" class="image-update-update small">{{ row.imageUpdates }} with a newer image</div>
-              </td>
-              <td class="muted">
-                <div class="cell-metric-row">
-                  <span>{{ cpuLabel(row) }}</span>
-                  <span v-if="row.spark" class="host-spark" aria-hidden="true">
-                    <mini-spark :samples="row.spark.cpu" variant="cpu" :slot-count="60" :idle-below="sparkIdleCpu"></mini-spark>
-                  </span>
+                <div class="status-cell">
+                  <span>{{ containersLabel(row) }}</span>
+                  <span v-for="p in containerProblems(row)" :key="p" class="problem-chip problem-warning">{{ p }}</span>
+                  <span v-if="row.imageUpdates" class="image-update-update small">{{ row.imageUpdates }} with a newer image</span>
                 </div>
               </td>
               <td class="muted">
                 <div class="cell-metric-row">
-                  <span>
-                    {{ memLabel(row) }}
-                    <span v-if="memPercent(row) !== null" class="small">({{ memPercent(row).toFixed(0) }}%)</span>
+                  <span v-if="row.spark" class="host-spark" aria-hidden="true">
+                    <mini-spark :samples="row.spark.cpu" variant="cpu" :slot-count="60" :idle-below="sparkIdleCpu"></mini-spark>
                   </span>
+                  <span class="metric-value">{{ cpuLabel(row) }}</span>
+                </div>
+              </td>
+              <td class="muted">
+                <div class="cell-metric-row">
                   <span v-if="row.spark" class="host-spark" aria-hidden="true">
                     <mini-spark :samples="row.spark.mem" variant="mem" :slot-count="60"></mini-spark>
+                  </span>
+                  <span class="metric-value">
+                    {{ memLabel(row) }}
+                    <span v-if="memPercent(row) !== null" class="small">({{ memPercent(row).toFixed(0) }}%)</span>
                   </span>
                 </div>
               </td>
