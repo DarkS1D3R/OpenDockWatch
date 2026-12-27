@@ -47,7 +47,7 @@ export function statusBadge({ paused, suspended, pendingCount = 0 }) {
     return {
       cls: 'log-status-paused',
       text: `⏸ paused${pendingCount ? ' · ' + pendingCount + ' held' : ''}`,
-      title: 'Paused - new lines are being held. Press space (or click Resume) to catch up.',
+      title: 'Paused - new lines are being held. Click or press space to catch up.',
     };
   }
   if (suspended) {
@@ -57,5 +57,9 @@ export function statusBadge({ paused, suspended, pendingCount = 0 }) {
       title: 'Paused while this tab was in the background - it resumes from the latest lines when you come back',
     };
   }
-  return { cls: 'log-status-active', text: '▶ active', title: 'Streaming live - press space to pause' };
+  return {
+    cls: 'log-status-active',
+    text: '▶ active',
+    title: 'Streaming live - click or press space to pause. New lines are held, not dropped.',
+  };
 }
