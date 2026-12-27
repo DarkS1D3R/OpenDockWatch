@@ -167,7 +167,9 @@ function statusError(state, pathname, status, body) {
     return agentError(`${where} has no agent API (404): set AGENT_ENABLED=true there, and check the port and any proxy path`, { status });
   }
   if (status === 429) return agentError(`${where} is rate limiting this central (429)${detail ? `: ${detail}` : ''}`, { status });
-  return agentError(`${where} answered ${status}${detail ? `: ${detail}` : ''}`, { status, stderr: detail || undefined });
+  // A 504 from anyone, or a 5xx without the agent's own JSON error (a proxy's page), leaves an action's outcome open.
+  const ambiguous = status === 504 || (status >= 500 && !detail);
+  return agentError(`${where} answered ${status}${detail ? `: ${detail}` : ''}`, { status, stderr: detail || undefined, ambiguous });
 }
 
 // One GET, bounded in time and size. Never follows a redirect: a 3xx is an error, so the token cannot
@@ -210,7 +212,7 @@ function rawGet(state, token, pathname, query, timeoutMs, { method = 'GET', acto
         res.on('data', (chunk) => {
           size += chunk.length;
           if (size > limits.maxBodyBytes) {
-            finish(reject, agentError(`agent at ${state.url.host} sent more than ${limits.maxBodyBytes} bytes`));
+            finish(reject, agentError(`agent at ${state.url.host} sent more than ${limits.maxBodyBytes} bytes`, { ambiguous: true }));
             req.destroy();
             return;
           }
@@ -222,7 +224,8 @@ function rawGet(state, token, pathname, query, timeoutMs, { method = 'GET', acto
           try {
             body = text ? JSON.parse(text) : null;
           } catch {
-            if (res.statusCode < 300) return finish(reject, agentError(`agent at ${state.url.host} sent a reply that is not JSON`));
+            if (res.statusCode < 300)
+              return finish(reject, agentError(`agent at ${state.url.host} sent a reply that is not JSON`, { ambiguous: true }));
           }
           finish(resolve, { status: res.statusCode, body });
         });
@@ -533,7 +536,7 @@ const getImageRepoDigests = (host, ids) => idMap(host, '/repo-digests', ids, IMA
 async function refreshIconHints() {}
 async function refreshPodmanHealth() {}
 
-// One POST, never retried. A timeout or a reset after the request left means the action may have run.
+// One POST, never retried. A timeout, a reset or a gateway error after the request left means it may have run.
 async function post(host, pathname, { timeoutMs, actor, needs }) {
   const state = stateFor(host);
   const token = secrets.getToken(host.id);
@@ -544,7 +547,7 @@ async function post(host, pathname, { timeoutMs, actor, needs }) {
     track(host, null);
     return res;
   } catch (err) {
-    if (err.sent || err.code === 'ECONNRESET') {
+    if (err.sent || err.ambiguous || err.code === 'ECONNRESET') {
       throw agentError(`agent at ${state.url.host} did not confirm the action; the result is unknown, check the container's state`, {
         resultUnknown: true,
       });

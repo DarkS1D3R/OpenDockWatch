@@ -747,3 +747,39 @@ test.describe('logs', () => {
     assert.ok(!run.events.error.message.includes(TOKEN));
   });
 });
+
+test.describe('an action whose answer was lost on the way', () => {
+  const ACTIONS = { ...INFO, capabilities: ['info', 'actions'] };
+  const page = (status) => (req, res) => {
+    res.writeHead(status, { 'Content-Type': 'text/html' });
+    res.end('<html>gateway</html>');
+  };
+  const act = async (answer) => {
+    const { host, requests } = await startAgent({ '/info': ACTIONS, '/containers/abc/stop': answer });
+    const err = await agentClient.containerAction(host, 'abc', 'stop').then(
+      () => null,
+      (e) => e
+    );
+    assert.equal(requests.filter((r) => r.path === '/containers/abc/stop').length, 1, 'never retried');
+    return err;
+  };
+
+  test('a proxy error page, any 504 and an unreadable success all report the result as unknown', async () => {
+    for (const answer of [page(502), page(504), page(200), json(504, { error: 'timed out waiting for the docker daemon' })]) {
+      const err = await act(answer);
+      assert.equal(err.resultUnknown, true, err.message);
+      assert.match(err.message, /result is unknown/);
+    }
+  });
+
+  test("the agent's own error stays a definite failure with its reason", async () => {
+    for (const [status, error] of [
+      [502, 'No such container: abc'],
+      [409, 'a script is still running for shop'],
+    ]) {
+      const err = await act(json(status, { error }));
+      assert.equal(err.resultUnknown, undefined);
+      assert.equal(err.stderr, error);
+    }
+  });
+});

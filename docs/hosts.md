@@ -176,6 +176,7 @@ What the streams need from any proxy:
 
 - **No response buffering** on `/api/agent/v1/events` and `/api/agent/v1/containers/*/logs`, or lines arrive in bursts or not at all.
 - **A read timeout well above the 30 s heartbeat** (120 s above). The central drops a stream that is silent for 90 s and reconnects.
+- **A read timeout longer than your slowest action.** One container can take 48 s, and a compose group about 45 s for each container in it, so raise the 120 s above for large groups. When the proxy gives up first, the central reports the result as unknown.
 - **The `Authorization` header passed through** to the agent.
 - **No redirect from http to https for the API path.** The central never follows a redirect, because that could send the token somewhere it was not entered. Enter the https address in the host form; an http address that redirects fails with "redirects are never followed".
 - Expose only `/api/agent/v1/` (and `/healthz` if you want it). The agent's UI does not belong on the internet.
@@ -251,5 +252,7 @@ Tested against Podman 5.8, rootful, both through a mounted socket and over SSH.
 ## Reverse proxy
 
 If you're putting OpenDockWatch behind a reverse proxy (nginx, Caddy, Traefik, etc.) that terminates TLS, set `TRUST_PROXY=true` in `.env` so Express trusts the proxy's `X-Forwarded-For`/`X-Forwarded-Proto` headers — this is needed for the session cookie's `Secure` flag and for the login rate limiter to see the real client IP rather than the proxy's.
+
+Make the proxy pass the original host name (nginx: `proxy_set_header Host $http_host;`; Caddy and Traefik do this by default). OpenDockWatch refuses actions sent from another site or port, and over plain HTTP it compares the browser's `Origin` with `Host`. A rewritten `Host` makes every login and action fail with "cross-site request refused".
 
 Leave `TRUST_PROXY` unset (the default) if OpenDockWatch is reachable directly, without a proxy in front. Trusting `X-Forwarded-For` from an untrusted client lets them spoof `req.ip` on every request, which defeats the login rate limiter (each spoofed IP gets its own fresh attempt budget) and lets an attacker forge the IP recorded in `auth.failure` log lines.

@@ -492,3 +492,74 @@ test('addHost: the first poll and first disk poll never overlap the next ones', 
   t.mock.timers.tick(DISK_POLL_MS);
   assert.equal(calls.disk, 2, 'the next disk poll is scheduled from when the first finished');
 });
+
+test('a host removed while its polls are in flight records and alerts nothing', async (t) => {
+  const HOST = { id: 'collector-removed-host', name: 'Edge', dockerHost: null };
+  const flush = () => new Promise((r) => setImmediate(r));
+
+  function setup(t2) {
+    const pending = {};
+    const held = (name) => () => new Promise((resolve, reject) => (pending[name] = { resolve, reject }));
+    t2.mock.timers.enable({ apis: ['setTimeout'] });
+    t2.mock.method(docker, 'listContainers', held('list'));
+    t2.mock.method(docker, 'getStats', held('stats'));
+    t2.mock.method(docker, 'getHostInfo', held('info'));
+    t2.mock.method(docker, 'checkHost', held('probe'));
+    t2.mock.method(docker, 'getDiskUsage', held('disk'));
+    t2.mock.method(docker, 'refreshIconHints', () => Promise.resolve());
+    t2.mock.method(docker, 'refreshPodmanHealth', () => Promise.resolve());
+    t2.mock.method(statsWatcher, 'addHost', () => {});
+    t2.mock.method(statsWatcher, 'removeHost', () => {});
+    t2.mock.method(statsWatcher, 'getSamples', () => null);
+    const effects = [
+      t2.mock.method(alerts, 'handleHostReachability', () => {}),
+      t2.mock.method(alerts, 'handleDiskUsage', () => {}),
+      t2.mock.method(db, 'insertMetrics', () => {}),
+    ];
+    t2.after(() => metricsCollector.removeHost(HOST.id));
+    return { pending, count: () => effects.reduce((n, m) => n + m.mock.callCount(), 0) };
+  }
+  const POLL = ['list', 'stats', 'info'];
+  const answers = { list: [], stats: {}, info: { ncpu: 4, memTotalBytes: 1e9 } };
+
+  await t.test('when its calls fail because the connection was closed', async (t2) => {
+    const { pending, count } = setup(t2);
+    metricsCollector.addHost(HOST);
+    metricsCollector.removeHost(HOST.id);
+    for (const name of POLL) pending[name].reject(new Error('connection reset'));
+    await flush();
+    assert.equal(count(), 0);
+  });
+
+  await t.test('when its calls still answer', async (t2) => {
+    const { pending, count } = setup(t2);
+    metricsCollector.addHost(HOST);
+    metricsCollector.removeHost(HOST.id);
+    for (const name of POLL) pending[name].resolve(answers[name]);
+    await flush();
+    assert.equal(count(), 0);
+  });
+
+  await t.test('when it was already down and being probed', async (t2) => {
+    const { pending, count } = setup(t2);
+    t2.mock.method(db, 'getHostReachabilitySeed', () => false);
+    metricsCollector.addHost(HOST);
+    metricsCollector.removeHost(HOST.id);
+    pending.probe.resolve(false);
+    await flush();
+    assert.equal(count(), 0);
+  });
+
+  await t.test('when the disk poll is the one in flight', async (t2) => {
+    const { pending, count } = setup(t2);
+    metricsCollector.addHost(HOST);
+    for (const name of POLL) pending[name].resolve(answers[name]);
+    await flush();
+    const before = count();
+    assert.ok(pending.disk, 'the disk poll has started');
+    metricsCollector.removeHost(HOST.id);
+    pending.disk.resolve([]);
+    await flush();
+    assert.equal(count(), before);
+  });
+});

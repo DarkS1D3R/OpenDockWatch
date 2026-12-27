@@ -22,7 +22,7 @@ const imageUpdates = require('./imageUpdates');
 const statsWatcher = require('./statsWatcher');
 const prometheus = require('./prometheus');
 const { createWatchdog } = require('./watchdog');
-const { REQUEST_TIMEOUT_MS, isStreamingPath, requestTimeout, requireHost, loggableUrl } = require('./routes/middleware');
+const { REQUEST_TIMEOUT_MS, isStreamingPath, requestTimeout, requireHost, loggableUrl, refuseCrossSite } = require('./routes/middleware');
 const { getOpenLogStreams, router: containerRoutes } = require('./routes/containers');
 const { router: settingsRoutes } = require('./routes/settings');
 const sessionRoutes = require('./routes/session');
@@ -116,8 +116,14 @@ function clientErrorStatus(code) {
   return code === 'ERR_HTTP_REQUEST_TIMEOUT' ? '408 Request Timeout' : '400 Bad Request';
 }
 
-if (!AGENT_ONLY && !process.env.SESSION_SECRET) {
-  logger.warn('config.session_secret.missing', { hint: 'using an insecure default - set SESSION_SECRET in .env' });
+// A secret anyone can read in the repo signs nothing, .env.example's placeholder included: production
+// refuses to start, elsewhere each run gets a random one (docs/architecture/server.md#auth-and-roles).
+function resolveSessionSecret(env) {
+  if (env.SESSION_SECRET && env.SESSION_SECRET !== 'change-me') return env.SESSION_SECRET;
+  if (env.NODE_ENV === 'production')
+    throw new Error('SESSION_SECRET is missing or still "change-me": set it in .env to a long random string (.env.example shows how)');
+  logger.warn('config.session_secret.missing', { hint: 'using a random one, so logins end on restart - set SESSION_SECRET in .env' });
+  return crypto.randomBytes(32).toString('hex');
 }
 
 // Behind a reverse proxy terminating TLS, needed for `cookie.secure: 'auto'` and req.ip/the
@@ -211,7 +217,7 @@ if (!AGENT_ONLY) {
         client: db.client,
         expired: { clear: true, intervalMs: 15 * 60 * 1000 },
       }),
-      secret: process.env.SESSION_SECRET || 'insecure-dev-secret',
+      secret: resolveSessionSecret(process.env),
       resave: false,
       saveUninitialized: false,
       cookie: { httpOnly: true, sameSite: 'lax', secure: 'auto', maxAge: 8 * 60 * 60 * 1000 },
@@ -311,7 +317,7 @@ if (!AGENT_ONLY) {
     });
   }
 
-  app.post('/login', loginLimiter, async (req, res) => {
+  app.post('/login', refuseCrossSite, loginLimiter, async (req, res) => {
     const { username, password } = req.body || {};
     try {
       const account = await verifyLogin(username, password);
@@ -330,7 +336,7 @@ if (!AGENT_ONLY) {
     }
   });
 
-  app.post('/logout', (req, res) => {
+  app.post('/logout', refuseCrossSite, (req, res) => {
     req.session.destroy(() => res.json({ ok: true }));
   });
 
@@ -385,6 +391,7 @@ app.get('/metrics', (req, res) => {
 });
 
 const api = express.Router();
+api.use(refuseCrossSite);
 api.use(requireAuth);
 api.use(requestTimeout(REQUEST_TIMEOUT_MS));
 
@@ -572,6 +579,7 @@ module.exports = {
   agentApp,
   parseAgentListener,
   parseAgentOnly,
+  resolveSessionSecret,
   AGENT_ONLY,
   api,
   requestTimeout,

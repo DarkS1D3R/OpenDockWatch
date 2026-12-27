@@ -117,7 +117,7 @@ Both built for `linux/amd64` and `linux/arm64`.
 
 Minimum required in `.env`:
 
-- `SESSION_SECRET` — random string that signs the session cookie
+- `SESSION_SECRET` — random string that signs the session cookie; the server won't start while it is missing or `change-me`
 - `AUTH_USER` / `AUTH_PASS_HASH` — login credentials (see Quick start above for generating the hash)
 
 Everything else — a second read-only login, remote SSH hosts, alert thresholds, webhook notifications, data retention — is optional and documented inline in [`.env.example`](https://raw.githubusercontent.com/DarkS1D3R/OpenDockWatch/main/.env.example) and [`config/hosts.example.json`](https://raw.githubusercontent.com/DarkS1D3R/OpenDockWatch/main/config/hosts.example.json).
