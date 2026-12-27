@@ -3149,16 +3149,17 @@ table.uptime-table {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 8px;
+  overflow: clip;
 }
 table.uptime-table th,
 table.uptime-table td {
   text-align: left;
-  padding: 8px 12px;
+  padding: 10px 12px;
   border-bottom: 1px solid var(--border);
   font-size: 14px;
 }
 /* Pinned under the sticky .topbar (91px, the same offset .detail-panel uses) so the column names
-   stay visible down a long report. No overflow:hidden on the table - it would clip the sticky - and
+   stay visible down a long report. The table's overflow is clip, not hidden, which would unstick it - and
    a collapsed border stays behind when the cell sticks, hence the inset shadow. */
 table.uptime-table th {
   color: var(--muted);
